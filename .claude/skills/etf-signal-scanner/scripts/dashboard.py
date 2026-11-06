@@ -29,6 +29,7 @@ from tkinter import messagebox, ttk
 from zoneinfo import ZoneInfo
 
 import chart
+import ma_moves
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 REPO_DIR = SKILL_DIR.parent.parent.parent
@@ -171,6 +172,133 @@ def row_tag(row: dict) -> str:
     return "plain"
 
 
+def slack_text(d: dict) -> tuple[str, str]:
+    """The dashboard's Slack line: alert webhook, then the heartbeat channel."""
+    if not d.get("slack_webhook"):
+        return "NO webhook saved, so nothing is posted. Run windows\\install.ps1 to add it.", RED
+    text = "posting alerts and status messages via the saved webhook"
+    every, chan = d.get("heartbeat_every"), d.get("heartbeat_channel") or "#heartbeat"
+    if not every:
+        return text, ""
+    if not d.get("heartbeat_webhook"):
+        return text + f"  ·  heartbeat: NO {chan} webhook saved (run windows\\install.ps1)", AMBER
+    if d.get("heartbeat_error"):
+        return text + f"  ·  heartbeat to {chan} FAILED: {d['heartbeat_error'][:80]}", RED
+    t = parse_time(d.get("heartbeat_posted"))
+    return text + f"  ·  heartbeat to {chan} every {every} min" + (f", last {t:%H:%M}" if t else ""), ""
+
+
+def ended_row(g: dict) -> tuple:
+    """Signals-table values for a signal that ended today (shown greyed out)."""
+    t = parse_time(g.get("ended_at"))
+    still = ", ".join(f"{lvl} on {tf}" for tf, lvl in (g.get("still") or {}).items())
+    on = f"gone on {', '.join(g.get('lost') or [])}" + (f"; still {still}" if still else "")
+    return (g.get("ticker", ""), "Bullish ▲" if g.get("direction") == "bull" else "Bearish ▼",
+            g.get("level", "SIGNAL"), f"ended {t:%H:%M}" if t else "ended", on,
+            ", ".join(g.get("funds") or []) or "none mapped")
+
+
+def moves_summary_text(store: dict) -> str:
+    a = ma_moves.summarize(store["closed"])["all"]
+    n_open = len(store["open"])
+    if not a["signals"]:
+        text = "no finished moves yet (each new SIGNAL is followed until it reaches the 20 MA or gives up)"
+    else:
+        text = (f"{a['hits']} of {a['signals']} signals reached the 20 MA ({a['hit_rate']:.0f}%)  ·  "
+                f"average best {a['avg_best_pct']:.0f}% of the way")
+    return text + (f"  ·  {n_open} being followed now" if n_open else "")
+
+
+def move_row(m: dict) -> tuple:
+    t = parse_time(m.get("alerted_at")) or parse_time(m.get("signal_bar"))
+    result = {"hit": "reached MA", "missed": "missed", "open": "following"}.get(m.get("result"), m.get("result", ""))
+    candles = m.get("bars_to_hit") if m.get("result") == "hit" else m.get("bars_watched", 0)
+    return (m["ticker"], "Bullish ▲" if m["direction"] == "bull" else "Bearish ▼", m["timeframe"],
+            f"{t:%a %b %d %H:%M}" if t else "", f"{m['entry']:,.2f}", f"{m['ma_at_signal']:,.2f}",
+            f"{m.get('distance_pct', 0):.2f}%", result, f"{m.get('best_pct', 0):.0f}%", str(candles),
+            f"{m.get('against_pct', 0):.0f}%")
+
+
+class MovesWindow(tk.Toplevel):
+    """How far price moved back toward the 20 MA after each SIGNAL."""
+
+    COLS = ("ticker", "setup", "tf", "when", "entry", "ma", "dist", "result", "best", "candles", "against")
+    HEADS = ("Ticker", "Setup", "TF", "Signal", "Entry", "20 MA then", "Away", "Result", "Best % of way",
+             "Candles", "Went against")
+
+    def __init__(self, master):
+        super().__init__(master)
+        self.master_dash = master
+        self.title("Moves back to the 20 MA")
+        self.geometry("1060x600")
+        top = ttk.Frame(self, padding=(12, 10, 12, 4))
+        top.pack(fill="x")
+        ttk.Label(top, wraplength=1000, justify="left", foreground=GREY, text=(
+            "After each new SIGNAL the scanner follows price on that timeframe until a candle reaches its 20 MA "
+            "(the middle Bollinger band) or the move gives up. 'Best % of way' = how much of the distance from the "
+            "alert price to the 20 MA was covered (100% = reached it). 'Went against' = how far it moved the "
+            "other way first, as % of that distance. Double-click a row for its chart.")).pack(anchor="w")
+        bar = ttk.Frame(top)
+        bar.pack(anchor="w", pady=(6, 0))
+        ttk.Button(bar, text="Open CSV log", command=self.open_csv).pack(side="left")
+        self.summary = ttk.Treeview(self, columns=("setup", "signals", "hits", "rate", "best", "bars", "against"),
+                                    show="headings", height=6)
+        for c, h, w in zip(self.summary["columns"],
+                           ("Setup", "Signals", "Reached MA", "Hit rate", "Avg best", "Median candles to hit",
+                            "Avg went against"), (140, 80, 100, 80, 90, 160, 130)):
+            self.summary.heading(c, text=h)
+            self.summary.column(c, width=w, anchor="w")
+        self.summary.pack(fill="x", padx=12, pady=(8, 4))
+        frame = ttk.Frame(self, padding=(12, 0, 12, 12))
+        frame.pack(fill="both", expand=True)
+        self.tree = ttk.Treeview(frame, columns=self.COLS, show="headings")
+        for c, h, w in zip(self.COLS, self.HEADS, (60, 85, 40, 130, 80, 85, 60, 90, 100, 65, 95)):
+            self.tree.heading(c, text=h)
+            self.tree.column(c, width=w, anchor="w")
+        sb = ttk.Scrollbar(frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        self.tree.tag_configure("hit", background="#dafbe1")
+        self.tree.tag_configure("missed", background="#ffebe9")
+        self.tree.tag_configure("open", foreground=BLUE)
+        self.tree.bind("<Double-1>", self.open_chart)
+        self.fill()
+
+    def fill(self):
+        store = ma_moves.load()
+        s = ma_moves.summarize(store["closed"])
+        self.summary.delete(*self.summary.get_children())
+        groups = [("All signals", s["all"])] + [
+            (("Bullish " if k.startswith("bull") else "Bearish ") + k.split(":")[1], g) for k, g in s["groups"].items()]
+        for name, g in groups:
+            if not g["signals"]:
+                continue
+            self.summary.insert("", "end", values=(
+                name, g["signals"], g["hits"], f"{g['hit_rate']:.0f}%", f"{g['avg_best_pct']:.0f}%",
+                "" if g["median_bars_to_hit"] is None else g["median_bars_to_hit"], f"{g['avg_against_pct']:.0f}%"))
+        if not self.summary.get_children():
+            self.summary.insert("", "end", values=("No finished moves yet", "", "", "", "", "", ""))
+        self.tree.delete(*self.tree.get_children())
+        for m in list(reversed(store["open"])) + list(reversed(store["closed"])):
+            self.tree.insert("", "end", tags=(m.get("result", "open"),), values=move_row(m))
+
+    def open_chart(self, _event=None):
+        sel = self.tree.selection()
+        if sel:
+            vals = self.tree.item(sel[0], "values")
+            if vals and vals[0]:
+                self.master_dash.open_chart(vals[0])
+
+    def open_csv(self):
+        if not ma_moves.LOG_FILE.exists():
+            messagebox.showinfo("ETF Scanner", f"No finished moves logged yet.\n{ma_moves.LOG_FILE}", parent=self)
+        elif os.name == "nt":
+            os.startfile(ma_moves.LOG_FILE)        # noqa: S606 - opens in Excel / the default app
+        else:
+            subprocess.Popen(["xdg-open", str(ma_moves.LOG_FILE)])
+
+
 def look_at(row: dict) -> str:
     out = []
     for a in row.get("alerts", []):
@@ -228,25 +356,29 @@ class Dashboard(tk.Tk):
         self.btn_scan = ttk.Button(buttons, text="⟳  Scan now", style="Big.TButton", command=self.scan_now)
         self.btn_log = ttk.Button(buttons, text="Open log", command=self.open_log)
         self.btn_webull = ttk.Button(buttons, text="Connect Webull", command=self.connect_webull)
+        self.btn_moves = ttk.Button(buttons, text="20 MA moves", command=self.open_moves)
         self.login_proc = None
-        for i, b in enumerate((self.btn_start, self.btn_pause, self.btn_scan, self.btn_log, self.btn_webull)):
+        self.moves_win = None
+        self.moves_seen = None
+        for i, b in enumerate((self.btn_start, self.btn_pause, self.btn_scan, self.btn_log, self.btn_webull,
+                               self.btn_moves)):
             b.grid(row=0, column=i, padx=(0, 8))
 
         info = ttk.Frame(self, padding=(14, 6, 14, 6))
         info.pack(fill="x")
         self.info: dict[str, ttk.Label] = {}
-        for r, key in enumerate(("Last check", "Next check", "Last market scan", "Data", "Slack")):
+        for r, key in enumerate(("Last check", "Next check", "Last market scan", "Data", "Slack", "20 MA moves")):
             ttk.Label(info, text=key + ":", font=("Segoe UI", 10, "bold")).grid(row=r, column=0, sticky="w", padx=(0, 10))
             lbl = ttk.Label(info, text="")
             lbl.grid(row=r, column=1, sticky="w")
             self.info[key] = lbl
         self.notice_lbl = ttk.Label(info, text="", foreground=BLUE)
-        self.notice_lbl.grid(row=5, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        self.notice_lbl.grid(row=6, column=0, columnspan=2, sticky="w", pady=(4, 0))
 
         body = ttk.PanedWindow(self, orient="vertical")
         body.pack(fill="both", expand=True, padx=14, pady=(4, 6))
 
-        sig_box = ttk.Labelframe(body, text=" Signals and watches from the last market scan  (double-click for the chart) ", padding=6)
+        sig_box = ttk.Labelframe(body, text=" Signals and watches from the last market scan, and signals that ended today (grey)  (double-click for the chart) ", padding=6)
         self.sig = self._tree(sig_box, ("ticker", "setup", "level", "new", "on", "look"),
                               ("Ticker", "Setup", "Level", "New?", "Triggered on", "Look at"),
                               (80, 90, 80, 60, 300, 420), height=5)
@@ -282,6 +414,7 @@ class Dashboard(tk.Tk):
         tree.tag_configure("bull_signal", background="#dafbe1")
         tree.tag_configure("bear_signal", background="#ffebe9")
         tree.tag_configure("watch", background="#fff8c5")
+        tree.tag_configure("ended", foreground=GREY)
         return tree
 
     def _build_all_tree(self, timeframes):
@@ -417,6 +550,25 @@ class Dashboard(tk.Tk):
                 pass
         return text, ""
 
+    def open_moves(self):
+        if self.moves_win is not None and self.moves_win.winfo_exists():
+            self.moves_win.deiconify()
+            self.moves_win.lift()
+            return
+        self.moves_win = MovesWindow(self)
+
+    def _moves_text(self):
+        try:
+            seen = ma_moves.STORE_FILE.stat().st_mtime
+        except OSError:
+            seen = None
+        if seen == self.moves_seen and seen is not None:
+            return
+        self.moves_seen = seen
+        self.info["20 MA moves"].configure(text=moves_summary_text(ma_moves.load()))
+        if self.moves_win is not None and self.moves_win.winfo_exists():
+            self.moves_win.fill()
+
     def open_log(self):
         if not LOG_FILE.exists():
             messagebox.showinfo("ETF Scanner", f"No log yet at\n{LOG_FILE}")
@@ -502,20 +654,19 @@ class Dashboard(tk.Tk):
         data_text, data_color = self._data_text(s)
         self.info["Data"].configure(text=data_text, foreground=data_color)
         if d:
-            self.info["Slack"].configure(
-                text="posting alerts and status messages via the saved webhook" if d.get("slack_webhook")
-                else "NO webhook saved, so nothing is posted. Run windows\\install.ps1 to add it.",
-                foreground="" if d.get("slack_webhook") else RED)
+            text, color = slack_text(d)
+            self.info["Slack"].configure(text=text, foreground=color)
+        self._moves_text()
         if self.notice_until and time.time() > self.notice_until:
             self.notice_lbl.configure(text="")
             self.notice_until = 0
 
-        key = (s.get("scanned_at"), s.get("forced"))
+        key = (s.get("scanned_at"), s.get("forced"), len(d.get("recent_lost") or []))
         if key != self.shown_scan:
             self.shown_scan = key
-            self.fill_tables(s)
+            self.fill_tables(s, d.get("recent_lost") or [])
 
-    def fill_tables(self, s: dict):
+    def fill_tables(self, s: dict, ended: list | None = None):
         tfs = s.get("timeframes") or ["1h", "2h", "4h", "1d"]
         if self.all is None or tfs != self.all_timeframes:
             self._build_all_tree(tfs)
@@ -538,6 +689,8 @@ class Dashboard(tk.Tk):
                 *[tf_cell(row["timeframes"].get(tf)) for tf in tfs], look_at(row)))
         if rows and not self.sig.get_children():
             self.sig.insert("", "end", values=("", "No signals or watches in the last scan.", "", "", "", ""))
+        for g in ended or []:
+            self.sig.insert("", "end", tags=("ended",), values=ended_row(g))
         errs = s.get("errors") or []
         if errs:
             shown = "; ".join(f"{e['ticker']}{'/' + e['timeframe'] if e.get('timeframe') else ''}: "

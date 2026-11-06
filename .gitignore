@@ -4,6 +4,7 @@ __pycache__/
 .claude/skills/etf-signal-scanner/state/
 .claude/skills/etf-signal-scanner/data/
 .claude/skills/etf-signal-scanner/slack_webhook_url.txt
+.claude/skills/etf-signal-scanner/slack_heartbeat_webhook_url.txt
 .claude/skills/etf-signal-scanner/.venv/
 .claude/skills/etf-signal-scanner/logs/
 .claude/skills/etf-signal-scanner/webull_credentials.yaml

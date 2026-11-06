@@ -43,6 +43,8 @@ import numpy as np
 import pandas as pd
 import yaml
 
+import ma_moves  # noqa: E402  (sibling module: 20 MA move tracking)
+
 SKILL_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = SKILL_DIR / "config.yaml"
 STATE_FILE = SKILL_DIR / "state" / "last_scan.json"
@@ -50,6 +52,7 @@ STATUS_FILE = SKILL_DIR / "state" / "status.json"
 CONTROL_FILE = SKILL_DIR / "state" / "control.json"      # written by the dashboard: pause / scan now
 DASHBOARD_FILE = SKILL_DIR / "state" / "dashboard.json"  # written by --loop: heartbeat + last check
 WEBHOOK_FILE = SKILL_DIR / "slack_webhook_url.txt"   # git-ignored; or set SLACK_WEBHOOK_URL
+HEARTBEAT_WEBHOOK_FILE = SKILL_DIR / "slack_heartbeat_webhook_url.txt"   # or SLACK_HEARTBEAT_WEBHOOK_URL
 ET = ZoneInfo("America/New_York")
 SESSION_OPEN = dt.time(9, 30)        # regular trading hours
 SESSION_CLOSE = dt.time(16, 0)
@@ -303,12 +306,13 @@ def _num(v) -> float | None:
     return None if math.isnan(f) else round(f, 4)
 
 
-def analyze(df: pd.DataFrame, cfg: dict) -> dict:
+def analyze(df: pd.DataFrame, cfg: dict, keep_frame: bool = False) -> dict:
     ind = compute_indicators(df, cfg["indicators"])
     last = ind.iloc[-1]
     snapshot = {col: _num(last[col]) for col in ind.columns
                 if col not in ("open", "volume")}
-    return {
+    extra = {"_frame": ind} if keep_frame else {}
+    return {**extra,
         "last_bar": ind.index[-1].isoformat(),
         "bars": len(ind),
         "price": _num(last["close"]),
@@ -589,6 +593,7 @@ def run_scan(cfg: dict, only: set[str] | None, now: dt.datetime) -> dict:
         session = requests.Session()
 
     results, errors = [], []
+    frames: dict[tuple[str, str], pd.DataFrame] = {}   # candles + 20 MA, for ma_moves (not output)
     for target in targets:
         t = target["ticker"]
         try:
@@ -607,7 +612,8 @@ def run_scan(cfg: dict, only: set[str] | None, now: dt.datetime) -> dict:
                 if bars is None or len(bars) < need:
                     raise RuntimeError(f"only {0 if bars is None else len(bars)} {tf} bars, need {need}")
                 check_price_jumps(bars, float(data_cfg.get("max_bar_change", 0.4)))
-                res = analyze(bars, cfg)
+                res = analyze(bars, cfg, keep_frame=True)
+                frames[(t, tf)] = res.pop("_frame")[ma_moves.FRAME_COLUMNS]
                 res["live"] = bool(now < bar_end(bars.index[-1], tf, session_close))
                 res["extended_hours"] = bool(data_cfg.get("include_prepost")) and TIMEFRAMES[tf][1] < 1440
                 tf_results[tf] = res
@@ -627,6 +633,7 @@ def run_scan(cfg: dict, only: set[str] | None, now: dt.datetime) -> dict:
         "tickers_scanned": len(results),
         "errors": errors,
         "results": results,
+        "_frames": frames,
     }
 
 
@@ -653,14 +660,50 @@ def _tf_summary(res: dict, direction: str, tf: str) -> dict:
             "indicators": res["indicators"]}
 
 
+def lost_signals(lost_keys: list[str], active: dict, previous: dict, by_ticker: dict,
+                 alert_levels: set) -> list[dict]:
+    """Group the timeframes whose alerted trigger just ended, per ticker + direction."""
+    groups: dict[tuple[str, str], list[str]] = {}
+    for key in lost_keys:
+        ticker, direction, tf = key.split(":", 2)
+        groups.setdefault((ticker, direction), []).append(tf)
+    out = []
+    for (ticker, direction), tfs in groups.items():
+        res = by_ticker[ticker]
+        order = list(res["timeframes"])
+        tfs.sort(key=lambda t: order.index(t) if t in order else len(order))
+        entries = [active.get(f"{ticker}:{direction}:{tf}") or previous.get(f"{ticker}:{direction}:{tf}") or {}
+                   for tf in tfs]
+        since = min((e["alerted_at"] for e in entries if e.get("alerted_at")), default=None)
+        level = max((e.get("alerted_level") for e in entries), key=LEVEL_RANK.get) or "SIGNAL"
+        still = {tf: r[direction]["level"] for tf, r in res["timeframes"].items()
+                 if r[direction]["level"] in alert_levels}
+        out.append({"ticker": ticker, "name": res.get("name", ticker), "direction": direction,
+                    "level": level, "lost": tfs, "since": since, "still": still,
+                    "price": res.get("price"),
+                    "trade": res.get("trade_bull" if direction == "bull" else "trade_bear", []),
+                    "timeframes": {tf: _tf_summary(r, direction, tf) for tf, r in res["timeframes"].items()}})
+    out.sort(key=lambda g: (g["ticker"], g["direction"]))
+    return out
+
+
 def apply_state(scan: dict, cfg: dict, use_state: bool, now: dt.datetime) -> None:
     """Group triggers per ticker+direction and tag which are new.
 
     State is kept per ticker:direction:timeframe. A trigger that disappears
     is remembered for `rules.clear_after_minutes`, so a live bar flickering
     in and out of a setup is not reported as new each time.
+
+    A trigger alerted at one of `slack.levels` stays "alerted" until it has
+    been below those levels for `slack.lost_after_scans` scans in a row; it
+    is then reported in scan["lost"] (a "signal ended" message) and a later
+    return counts as new again. A ticker that fails to download doesn't
+    count as a miss.
     """
     clear_after = float(cfg["rules"].get("clear_after_minutes", 60))
+    slack = cfg.get("slack") or {}
+    alert_levels = set(slack.get("levels") or ["SIGNAL"])
+    lost_after = max(1, int(slack.get("lost_after_scans", 2)))
     previous = {}
     if use_state and STATE_FILE.exists():
         try:
@@ -668,8 +711,35 @@ def apply_state(scan: dict, cfg: dict, use_state: bool, now: dt.datetime) -> Non
         except (OSError, json.JSONDecodeError):
             previous = {}
     stamp = now.astimezone(ET).isoformat(timespec="seconds")
+    by_ticker = {r["ticker"]: r for r in scan["results"]}
     active: dict[str, dict] = {}
     alerts = []
+    lost_keys: list[str] = []
+
+    def alerted(prior: dict | None) -> bool:
+        # entries from before this was tracked: alerted if stored at an alert level
+        return bool(prior) and bool(prior.get("alerted", prior.get("level") in alert_levels))
+
+    def miss(entry: dict, prior: dict, key: str) -> dict:
+        """An alerted trigger seen below the alert levels this scan."""
+        misses = int(prior.get("misses", 0)) + 1
+        if misses >= lost_after:
+            entry.update(alerted=False, lost_at=stamp)
+            entry.pop("misses", None)
+            lost_keys.append(key)
+        else:
+            entry.update(alerted=True, misses=misses)
+        for k in ("alerted_at", "alerted_level"):
+            if prior.get(k):
+                entry[k] = prior[k]
+        if "alerted_level" not in entry and prior.get("level") in alert_levels:
+            entry["alerted_level"] = prior["level"]
+        if "alerted_at" not in entry and prior.get("first_seen"):
+            entry["alerted_at"] = prior["first_seen"]
+        if "first_seen" not in entry and prior.get("first_seen"):
+            entry["first_seen"] = prior["first_seen"]
+        return entry
+
     for res in scan["results"]:
         for direction in ("bull", "bear"):
             tfs = res["timeframes"]
@@ -680,11 +750,21 @@ def apply_state(scan: dict, cfg: dict, use_state: bool, now: dt.datetime) -> Non
             for tf, level in triggers.items():
                 key = f"{res['ticker']}:{direction}:{tf}"
                 prior = previous.get(key)
-                is_new = prior is None or LEVEL_RANK[level] > LEVEL_RANK[prior.get("level")]
+                if level in alert_levels:
+                    is_new = not alerted(prior)
+                else:
+                    is_new = prior is None or LEVEL_RANK[level] > LEVEL_RANK[prior.get("level")]
                 if is_new:
                     new_tfs.append(tf)
-                active[key] = {"level": level, "last_seen": stamp,
-                               "first_seen": stamp if is_new else prior.get("first_seen", stamp)}
+                entry = {"level": level, "last_seen": stamp,
+                         "first_seen": stamp if is_new else prior.get("first_seen", stamp)}
+                if level in alert_levels:
+                    best = level if is_new else max(level, prior.get("alerted_level") or level, key=LEVEL_RANK.get)
+                    entry.update(alerted=True, alerted_level=best,
+                                 alerted_at=stamp if is_new else prior.get("alerted_at") or prior.get("first_seen", stamp))
+                elif alerted(prior):
+                    miss(entry, prior, key)
+                active[key] = entry
             best = max(triggers.values(), key=LEVEL_RANK.get)
             alerts.append({
                 "ticker": res["ticker"], "name": res["name"], "direction": direction,
@@ -701,6 +781,16 @@ def apply_state(scan: dict, cfg: dict, use_state: bool, now: dt.datetime) -> Non
             age = (now - dt.datetime.fromisoformat(prior["last_seen"])).total_seconds() / 60
         except (KeyError, ValueError, TypeError):
             age = math.inf
+        if alerted(prior):
+            ticker, _, tf = key.split(":", 2)
+            if tf in (by_ticker.get(ticker) or {}).get("timeframes", {}):
+                active[key] = miss(dict(prior), prior, key)     # scanned, and the trigger is gone
+                continue
+            if age < 7 * 24 * 60:
+                active[key] = prior      # no data for it this scan: don't count a miss
+                continue
+            cleared.append(key)          # not scanned for a week (e.g. removed from the list)
+            continue
         if age < clear_after:
             active[key] = prior          # cooling down; keep so a re-trigger isn't "new"
         else:
@@ -708,6 +798,7 @@ def apply_state(scan: dict, cfg: dict, use_state: bool, now: dt.datetime) -> Non
     alerts.sort(key=lambda a: (-LEVEL_RANK[a["level"]], not a["new"], -len(a["triggers"]), a["ticker"]))
     scan["alerts"] = alerts
     scan["cleared"] = sorted(cleared)
+    scan["lost"] = lost_signals(lost_keys, active, previous, by_ticker, alert_levels)
     if use_state:
         STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
         STATE_FILE.write_text(json.dumps({"updated": stamp, "active": active}, indent=2))
@@ -776,22 +867,75 @@ def alert_message(a: dict, cfg: dict, timeframes: list[str]) -> str:
             f"({a['name']}) · ${_fmt(a['price'], 2)} · triggered on {trig}")
     kind = "Leveraged" if bull else "Inverse leveraged"
     funds = ", ".join(describe_etf(e) for e in a["trade"]) or "none mapped"
+    rows = _tf_table(a["timeframes"], a["direction"], timeframes, set(a["triggers"]), rsi_lens)
+    return "\n".join([head, f"{kind}: **{funds}**", "", *rows, "",
+                      "_Screening alert from the ETF signal scanner, not financial advice._"])
+
+
+def _tf_table(summaries: dict, direction: str, timeframes: list[str], marked: set, rsi_lens: list[int]) -> list[str]:
+    bull = direction == "bull"
     rows = ["| TF | Status | Lean | RSI " + "/".join(map(str, rsi_lens)) + " | StochRSI K/D | MACD | Bollinger | Bar |",
             "|---|---|---|---|---|---|---|---|"]
     for tf in timeframes:
-        t = a["timeframes"].get(tf)
+        t = summaries.get(tf)
         if not t:
             rows.append(f"| {tf} | no data | | | | | | |")
             continue
         i = t["indicators"]
-        mark = " ★" if tf in a["triggers"] else ""
+        mark = " ★" if tf in marked else ""
         rows.append(
             f"| {tf}{mark} | {_status(t)} | {_lean_text(t)} | "
             + " / ".join(_fmt(i.get(f"rsi{n}")) for n in rsi_lens)
-            + f" | {_fmt(i.get('stoch_k'))} / {_fmt(i.get('stoch_d'))} | {_macd_text(t['macd'], a['direction'], True)} "
+            + f" | {_fmt(i.get('stoch_k'))} / {_fmt(i.get('stoch_d'))} | {_macd_text(t['macd'], direction, True)} "
             f"| {_band_text(t, bull)} | {_bar_label(t)} |")
-    return "\n".join([head, f"{kind}: **{funds}**", "", *rows, "",
-                      "_Screening alert from the ETF signal scanner, not financial advice._"])
+    return rows
+
+
+CONDITION_NAMES = {"rsi": "RSI", "stochrsi": "StochRSI", "macd": "MACD", "bollinger": "Bollinger"}
+
+
+def _since_text(iso: str | None, now: dt.datetime) -> str:
+    if not iso:
+        return ""
+    try:
+        start = dt.datetime.fromisoformat(iso).astimezone(ET)
+    except ValueError:
+        return ""
+    mins = max(0, int((now.astimezone(ET) - start).total_seconds() // 60))
+    took = f"{mins // 60}h {mins % 60:02d}m" if mins >= 60 else f"{mins}m"
+    day = "" if start.date() == now.astimezone(ET).date() else f"{start:%a} "
+    return f"signal since {day}{start:%H:%M} ET ({took})"
+
+
+def lost_message(g: dict, cfg: dict, timeframes: list[str], now: dt.datetime) -> str:
+    """Slack message: an alerted signal has ended on one or more timeframes."""
+    bull = g["direction"] == "bull"
+    word = "BULLISH" if bull else "BEARISH"
+    rsi_lens = [int(x) for x in cfg["indicators"]["rsi"]["lengths"]]
+    since = _since_text(g.get("since"), now)
+    head = (f":heavy_multiplication_x: **{word} {g['level']} ended: {g['ticker']}** ({g['name']}) · "
+            f"${_fmt(g['price'], 2)} · gone on {', '.join(g['lost'])}" + (f" · {since}" if since else ""))
+    lines = [head]
+    for tf in g["lost"]:
+        t = g["timeframes"].get(tf)
+        if not t:
+            continue
+        failed = [CONDITION_NAMES.get(c, c) for c, ok in t["conditions"].items() if not ok]
+        now_txt = f"now {t['level']} {t['met']}/{t['enabled']}" if t["level"] else f"now {t['met']}/{t['enabled']} conditions"
+        if not t["met"]:
+            lines.append(f"• {tf}: now {t['met']}/{t['enabled']}, none of the conditions met")
+        else:
+            lines.append(f"• {tf}: {now_txt}" + (f", {', '.join(failed)} no longer met" if failed else ""))
+    if g["still"]:
+        lines.append("Still a " + ", ".join(f"{lvl} on {tf}" for tf, lvl in g["still"].items()) + ".")
+    else:
+        lines.append(f"No {word.lower()} {g['level']} left on any timeframe.")
+    funds = ", ".join(describe_etf(e) for e in g["trade"])
+    if funds:
+        lines.append(f"{'Leveraged' if bull else 'Inverse leveraged'}: **{funds}**")
+    rows = _tf_table(g["timeframes"], g["direction"], timeframes, set(g["lost"]), rsi_lens)
+    return "\n".join([*lines, "", *rows, "",
+                      "_★ = where the signal ended. Screening alert from the ETF signal scanner, not financial advice._"])
 
 
 def build_notification(scan: dict, cfg: dict) -> dict | None:
@@ -802,11 +946,14 @@ def build_notification(scan: dict, cfg: dict) -> dict | None:
     levels = set(slack.get("levels") or ["SIGNAL"])
     fresh = [a for a in scan.get("alerts", [])
              if any(a["triggers"][tf] in levels for tf in a["new_triggers"])]
-    if not fresh:
+    lost = scan.get("lost", []) if slack.get("lost_messages", True) else []
+    if not fresh and not lost:
         return None
+    now = dt.datetime.fromisoformat(scan["scanned_at"]) if scan.get("scanned_at") else dt.datetime.now(tz=ET)
     return {"channel_id": slack["channel_id"], "channel_name": slack.get("channel_name"),
-            "count": len(fresh),
-            "messages": [alert_message(a, cfg, scan["timeframes"]) for a in fresh]}
+            "count": len(fresh) + len(lost), "lost_count": len(lost),
+            "messages": [alert_message(a, cfg, scan["timeframes"]) for a in fresh]
+                        + [lost_message(g, cfg, scan["timeframes"], now) for g in lost]}
 
 
 def format_text(scan: dict, cfg: dict, show_all: bool) -> str:
@@ -847,6 +994,10 @@ def format_text(scan: dict, cfg: dict, show_all: bool) -> str:
                     + f"  K/D {_fmt(i.get('stoch_k')):>5}/{_fmt(i.get('stoch_d')):<5}"
                     f"  MACD {_macd_text(t['macd'], direction, True):<14} BB {_band_text(t, direction == 'bull'):<22} {_bar_label(t)}")
         lines.append("")
+    for g in scan.get("lost", []):
+        still = ", ".join(f"{lvl} on {tf}" for tf, lvl in g["still"].items()) or "nothing"
+        lines.append(f"ENDED  {g['ticker']} {'bullish' if g['direction'] == 'bull' else 'bearish'} {g['level']} "
+                     f"on {', '.join(g['lost'])}  (still: {still})")
     if scan.get("cleared"):
         lines.append("Cleared since last scan: " + ", ".join(scan["cleared"]))
     if scan["errors"]:
@@ -972,6 +1123,31 @@ def combine_notify(cfg: dict, status_msgs: list[str], signals: dict | None) -> d
             "count": len(msgs), "status_count": len(status_msgs), "messages": msgs}
 
 
+def track_ma_moves(scan: dict, cfg: dict, frames: dict, now: dt.datetime) -> None:
+    """Open a 20 MA move for each new SIGNAL timeframe and follow the open ones
+    (see ma_moves.py); closed moves go to logs/ma_moves.csv and the scanner log."""
+    opts = ma_moves.settings(cfg)
+    if not opts["enabled"]:
+        return
+    try:
+        store = ma_moves.load()
+        started = ma_moves.open_moves(store, scan, {"SIGNAL"})
+        closed = ma_moves.update(store, frames, opts["max_bars"], now)
+        ma_moves.save(store)
+        ma_moves.append_csv(closed)
+    except Exception as exc:          # never let the move log break a scan
+        print(f"{now.astimezone(ET):%Y-%m-%d %H:%M} 20 MA move tracking failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+        return
+    stamp = f"{now.astimezone(ET):%Y-%m-%d %H:%M}"
+    for m in started:
+        print(f"{stamp} 20 MA move started: {ma_moves.describe(m)}", file=sys.stderr, flush=True)
+    for m in closed:
+        print(f"{stamp} 20 MA move finished: {ma_moves.describe(m)}", file=sys.stderr, flush=True)
+    scan["ma_moves"] = {"started": [m["id"] for m in started], "closed": closed,
+                        "open": len(store["open"]), "summary": ma_moves.summarize(store["closed"])["all"]}
+
+
 def scan_once(cfg: dict, args) -> dict:
     now = dt.datetime.now(tz=ET)
     extended = bool(cfg["data"].get("include_prepost"))
@@ -985,6 +1161,9 @@ def scan_once(cfg: dict, args) -> dict:
     only = {t.strip().upper() for t in args.tickers.split(",")} if args.tickers else None
     scan = run_scan(cfg, only, now)
     apply_state(scan, cfg, use_state=not args.no_state, now=now)
+    frames = scan.pop("_frames", {})
+    if not args.no_state:
+        track_ma_moves(scan, cfg, frames, now)
     msgs = update_status(now, cfg, scan) if track else []
     scan["notify"] = combine_notify(cfg, msgs, build_notification(scan, cfg))
     return scan
@@ -999,6 +1178,60 @@ def webhook_url() -> str | None:
     if not url and WEBHOOK_FILE.exists():
         url = WEBHOOK_FILE.read_text().strip()
     return url or None
+
+
+def heartbeat_webhook_url() -> str | None:
+    url = os.environ.get("SLACK_HEARTBEAT_WEBHOOK_URL", "").strip()
+    if not url and HEARTBEAT_WEBHOOK_FILE.exists():
+        url = HEARTBEAT_WEBHOOK_FILE.read_text().strip()
+    return url or None
+
+
+def heartbeat_settings(cfg: dict) -> dict:
+    h = cfg.get("heartbeat") or {}
+    return {"enabled": bool(h.get("enabled", True)), "every_minutes": max(1, int(h.get("every_minutes", 30))),
+            "channel_name": h.get("channel_name") or "#heartbeat"}
+
+
+def next_heartbeat(now: dt.datetime, every: int) -> dt.datetime:
+    """The next time on the clock (ET, counted from midnight) that's a multiple of `every` minutes."""
+    now = now.astimezone(ET)
+    midnight = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    done = int((now - midnight).total_seconds() // 60) // every + 1
+    return min(midnight + dt.timedelta(minutes=done * every),
+               midnight + dt.timedelta(days=1))     # restart at 00:00 if every doesn't divide the day
+
+
+def _hhmm(iso: str | None) -> str:
+    try:
+        return f"{dt.datetime.fromisoformat(iso).astimezone(ET):%H:%M}"
+    except (TypeError, ValueError):
+        return "?"
+
+
+def heartbeat_message(status: dict, now: dt.datetime) -> str:
+    """One "still alive" line for #heartbeat, from the loop's dashboard.json data."""
+    host = status.get("host") or socket.gethostname()
+    head = f"**ETF scanner alive** on {host} · {now.astimezone(ET):%a %b %d %H:%M} ET"
+    s = status.get("last_scan") or {}
+    nxt = f"next check {_hhmm(status['next_check'])}" if status.get("next_check") else ""
+    if status.get("paused"):
+        return f":yellow_heart: {head} · paused from the dashboard, not scanning"
+    result = status.get("last_result")
+    if result == "failed":
+        return (f":broken_heart: {head} · last check {_hhmm(status.get('last_check'))} FAILED: "
+                f"{(status.get('message') or '')[:200]}" + (f" · {nxt}" if nxt else ""))
+    parts = [head]
+    if result == "market_closed":
+        parts.append(f"outside scan hours ({status.get('hours', '')})")
+    if s.get("scanned_at"):
+        src = {"webull": "Webull", "yfinance": "Yahoo"}.get(s.get("source"), s.get("source") or "")
+        parts.append(f"last scan {_hhmm(s['scanned_at'])}: {s.get('tickers_scanned', 0)} ETFs, "
+                     f"{s.get('signal_count', 0)} signal(s), {s.get('error_count', 0)} error(s)"
+                     + (f", {src} data" if src else ""))
+    if nxt:
+        parts.append(nxt)
+    return ":green_heart: " + " · ".join(parts)
 
 
 def to_slack_mrkdwn(md: str) -> str:
@@ -1154,8 +1387,26 @@ def scan_summary(scan: dict, forced: bool = False) -> dict:
             "source_error": scan.get("source_error"),
             "alert_count": len(scan.get("alerts", [])),
             "signal_count": sum(1 for a in scan.get("alerts", []) if a["level"] == "SIGNAL"),
+            "lost": [{"ticker": g["ticker"], "name": g["name"], "direction": g["direction"],
+                      "level": g["level"], "lost": g["lost"], "still": g["still"], "since": g["since"],
+                      "price": g["price"], "funds": [describe_etf(e) for e in g["trade"]]}
+                     for g in scan.get("lost", [])],
             "posted": scan.get("posted", 0),
             "errors": scan["errors"][:50], "error_count": len(scan["errors"]), "rows": rows}
+
+
+def merge_recent_lost(recent: list[dict], lost: list[dict], scanned_at: str, keep: int = 20) -> list[dict]:
+    """Signals that ended today (newest first), for the dashboard."""
+    day = dt.datetime.fromisoformat(scanned_at).astimezone(ET).date()
+    fresh = [{**g, "ended_at": scanned_at} for g in lost]
+    out = []
+    for g in fresh + list(recent or []):
+        try:
+            if dt.datetime.fromisoformat(g["ended_at"]).astimezone(ET).date() == day:
+                out.append(g)
+        except (KeyError, ValueError, TypeError):
+            continue
+    return out[:keep]
 
 
 class LoopStatus:
@@ -1168,9 +1419,14 @@ class LoopStatus:
             "pid": os.getpid(), "host": socket.gethostname(), "started_at": now,
             "interval_minutes": interval,
             "hours": "04:00-20:00 ET" if cfg["data"].get("include_prepost") else "09:30-16:00 ET",
-            "slack_webhook": bool(webhook_url()), "paused": paused, "state": "idle",
+            "slack_webhook": bool(webhook_url()), "heartbeat_webhook": bool(heartbeat_webhook_url()),
+            "heartbeat_channel": heartbeat_settings(cfg)["channel_name"],
+            "heartbeat_every": heartbeat_settings(cfg)["every_minutes"] if heartbeat_settings(cfg)["enabled"] else None,
+            "heartbeat_posted": None, "heartbeat_error": None,
+            "paused": paused, "state": "idle",
             "last_check": None, "last_result": None, "message": None, "next_check": None,
             "last_scan": previous.get("last_scan"),       # keep showing results across restarts
+            "recent_lost": previous.get("recent_lost") or [],
             "scan_now_handled": None, "stopped_at": None,
         }
         self.saved = 0.0
@@ -1201,6 +1457,20 @@ def run_loop(cfg: dict, args) -> int:
     def stamp() -> str:
         return dt.datetime.now(tz=ET).isoformat(timespec="seconds")
 
+    hb = heartbeat_settings(cfg)
+    hb_url = heartbeat_webhook_url() if args.post_slack and hb["enabled"] else None
+    if args.post_slack and hb["enabled"] and not hb_url:
+        print(f"No heartbeat webhook (set SLACK_HEARTBEAT_WEBHOOK_URL or create {HEARTBEAT_WEBHOOK_FILE.name}); "
+              f"not posting to {hb['channel_name']}.", file=sys.stderr, flush=True)
+    next_hb = next_heartbeat(dt.datetime.now(tz=ET), hb["every_minutes"])
+
+    def heartbeat() -> None:
+        now = dt.datetime.now(tz=ET)
+        errs = post_to_slack([heartbeat_message(status.data, now)], hb_url)
+        for err in errs:
+            print(f"{now:%Y-%m-%d %H:%M} Heartbeat post failed: {err}", file=sys.stderr, flush=True)
+        status.save(heartbeat_posted=None if errs else stamp(), heartbeat_error=errs[0][:200] if errs else None)
+
     control = read_control()
     paused = control["paused"]
     handled = control["scan_now"]          # ignore requests made before this start
@@ -1222,8 +1492,11 @@ def run_loop(cfg: dict, args) -> int:
                             message="Outside scan hours; skipped.")
             else:
                 s = scan_summary(scan, forced=force)
+                recent = merge_recent_lost(status.data.get("recent_lost"), s["lost"], s["scanned_at"])
+                ended = f", {len(s['lost'])} ended" if s["lost"] else ""
                 status.save(state="idle", last_check=stamp(), last_result="scanned", last_scan=s,
-                            message=f"{s['tickers_scanned']} ETFs scanned, {s['signal_count']} signal(s), "
+                            recent_lost=recent,
+                            message=f"{s['tickers_scanned']} ETFs scanned, {s['signal_count']} signal(s){ended}, "
                                     f"{s['error_count']} error(s)" + (" (Scan now)" if force else ""))
         except Exception as exc:
             print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} scan failed: {exc}", file=sys.stderr, flush=True)
@@ -1257,6 +1530,10 @@ def run_loop(cfg: dict, args) -> int:
                 status.save(next_check=dt.datetime.fromtimestamp(next_run, tz=ET).isoformat(timespec="seconds"))
             elif time.monotonic() - status.saved >= HEARTBEAT_SECONDS:
                 status.save()
+            if dt.datetime.now(tz=ET) >= next_hb:
+                if hb_url:
+                    heartbeat()
+                next_hb = next_heartbeat(dt.datetime.now(tz=ET), hb["every_minutes"])
             time.sleep(max(0.2, min(POLL_SECONDS, next_run - time.time())))
     except KeyboardInterrupt:
         status.save(state="stopped", stopped_at=stamp())
@@ -1281,8 +1558,12 @@ def main(argv=None) -> int:
                    help="post alerts/status straight to a Slack incoming webhook "
                         "(SLACK_WEBHOOK_URL or slack_webhook_url.txt) instead of via Claude")
     p.add_argument("--test-slack", action="store_true", help="post one test message via the webhook and exit")
+    p.add_argument("--test-heartbeat", action="store_true",
+                   help="post one test message via the heartbeat webhook (#heartbeat) and exit")
     p.add_argument("--webull-login", action="store_true",
                    help="log in to the Webull OpenAPI (approve the request in the Webull app), check data access, and exit")
+    p.add_argument("--ma-moves", action="store_true",
+                   help="print how often signals reached the 20 MA (from logs/ma_moves.csv / state) and exit")
     p.add_argument("--announce", choices=["start", "stop"],
                    help="post the started/stopped status message via the webhook and exit")
     args = p.parse_args(argv)
@@ -1308,6 +1589,19 @@ def main(argv=None) -> int:
         print("\n".join(errs) or "Test message posted.", file=sys.stderr if errs else sys.stdout)
         return 1 if errs else 0
 
+    if args.test_heartbeat:
+        url = heartbeat_webhook_url()
+        if not url:
+            print(f"No heartbeat webhook URL: set SLACK_HEARTBEAT_WEBHOOK_URL or create {HEARTBEAT_WEBHOOK_FILE}",
+                  file=sys.stderr)
+            return 2
+        hb = heartbeat_settings(cfg)
+        errs = post_to_slack([f":white_check_mark: **ETF scanner heartbeat test** from {socket.gethostname()} · "
+                              f"{dt.datetime.now(tz=ET):%H:%M} ET. A heartbeat will be posted here every "
+                              f"{hb['every_minutes']} min while the scanner runs."], url)
+        print("\n".join(errs) or "Heartbeat test message posted.", file=sys.stderr if errs else sys.stdout)
+        return 1 if errs else 0
+
     if args.webull_login:
         import webull_source as wb
         print("Requesting a Webull OpenAPI login. If asked, approve it in the Webull app "
@@ -1320,6 +1614,10 @@ def main(argv=None) -> int:
         print(("Webull: " if result["ok"] else "Webull problem: ") + result["message"]
               + (f" (login valid until {exp:%a %b %d})" if result["ok"] and exp else ""), flush=True)
         return 0 if result["ok"] else 1
+
+    if args.ma_moves:
+        print(ma_moves.report(ma_moves.load(), configured_timeframes(cfg["data"])), flush=True)
+        return 0
 
     if args.announce:
         url, msg = webhook_url(), lifecycle_message(cfg, args.announce, int(cfg.get("interval_minutes", 15)))

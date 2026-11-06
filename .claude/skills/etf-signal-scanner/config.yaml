@@ -107,9 +107,36 @@ slack:
   channel_id: C0CF5LJJTTP            # #etf-scanner, Ethereal Exchange workspace
   channel_name: "#etf-scanner"
   levels: [SIGNAL]                   # add WATCH to also post new near-misses
+  # Post "signal ended" when an alerted signal has been gone (below `levels`)
+  # for this many scans in a row on a timeframe. 2 = about 30 min, so a live
+  # candle dipping out for one scan doesn't post; 1 = on the first scan it's gone.
+  lost_messages: true
+  lost_after_scans: 2
   # Also post when the scanner stops for the day (first skipped scan after the
   # session ends) and when market data stops / resumes downloading.
   status_messages: true
+
+# ---------------------------------------------------------------- heartbeat
+# The --loop scanner posts a short "still alive" message to a separate channel
+# every `every_minutes`, on the clock (:00 and :30 for 30), day and night, also
+# when paused or outside scan hours, so a silent channel means it's down.
+# Slack webhooks are tied to one channel, so this one has its own webhook URL:
+# slack_heartbeat_webhook_url.txt (git-ignored) or SLACK_HEARTBEAT_WEBHOOK_URL.
+heartbeat:
+  enabled: true
+  every_minutes: 30
+  channel_id: C0CFQ06498R            # #heartbeat, Ethereal Exchange workspace
+  channel_name: "#heartbeat"
+
+# ---------------------------------------------------------------- 20 MA moves
+# After each new SIGNAL, follow the move back toward the 20-period MA (the
+# Bollinger middle band) on the timeframe that triggered: how much of the way
+# price gets (% of the distance), whether it reaches it and after how many
+# candles. Finished moves go to logs/ma_moves.csv; the dashboard shows the hit
+# rate, and `scan.py --ma-moves` prints it.
+ma_moves:
+  enabled: true
+  max_bars: 20          # give up ("missed") after this many candles without reaching the MA
 
 # ---------------------------------------------------------------- universe
 # underlying = what gets scanned.

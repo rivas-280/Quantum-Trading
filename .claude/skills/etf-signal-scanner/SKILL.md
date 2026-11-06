@@ -61,6 +61,11 @@ thresholds, lengths, timeframes, the loop interval and the ticker universe
      leveraged or inverse leveraged with its multiple (e.g. "SOXL 3x leveraged").
    - Then new WATCH items in one line each: ticker, timeframes, missing condition.
    - Ongoing alerts (`"new": false`) as one compact line, and `cleared` keys if any.
+   - Signals that ended (`lost`: one per ticker + direction, with the timeframes
+     in `lost` where it ended and the ones `still` signaling) in one line each.
+   - If `ma_moves.closed` is non-empty: one line each for moves back to the 20 MA
+     that finished (reached it after N candles, or missed with the best % of the way),
+     plus `ma_moves.summary` (hits of signals). `scan.py --ma-moves` prints the full report.
    - If there are no alerts: one line, e.g. "No setups on 30 ETFs (1h/2h/4h/D)."
    - Mention `errors` briefly (ticker, timeframe, reason) if present; do not retry them.
    Keep looping reports short: a few lines unless something new fired.
@@ -71,7 +76,8 @@ thresholds, lengths, timeframes, the loop interval and the ticker universe
    needed), then add the message links to your report. Send only when `notify`
    is present: the scanner already limits it to tickers with a timeframe that is
    newly triggered at the levels in `config.yaml` → `slack.levels` (ongoing
-   alerts are never re-posted), plus one-off status messages (stopped for the
+   alerts are never re-posted), a "signal ended" message for each entry in
+   `lost` (`notify.lost_count` of them, last), plus one-off status messages (stopped for the
    day, market data failing, data back; `notify.status_count` of them, first). If a send fails, say so in one line and carry
    on; do not retry or post elsewhere.
    Never post when the market is closed or when `notify` is null.

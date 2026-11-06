@@ -8,7 +8,7 @@
   What it does (safe to run again; it updates the existing install):
     1. Finds Python 3.11+ (offers to install it with winget if missing)
     2. Creates a private Python environment and installs the scanner's packages
-    3. Saves your Slack webhook URL and posts a test message
+    3. Saves your Slack webhook URL (and optionally a #heartbeat one) and posts a test message
     4. Saves your Webull OpenAPI App Key/Secret and connects to Webull (approve it in the Webull app)
     5. Optionally stops this PC from sleeping while plugged in
     6. Registers the scheduled task "ETF Signal Scanner", which starts the scanner
@@ -109,6 +109,24 @@ while (-not $current) {
 Set-Content -Path $Webhook -Value $current -NoNewline -Encoding ascii
 & $Py $Script --test-slack
 if ($LASTEXITCODE -ne 0) { Fail "Slack test post failed. Check the webhook URL and run the installer again." }
+
+# Heartbeat: a separate webhook, because a Slack webhook only posts to one channel.
+$HbWebhook = Join-Path $Skill "slack_heartbeat_webhook_url.txt"
+$hb = if (Test-Path $HbWebhook) { (Get-Content $HbWebhook -Raw).Trim() } else { "" }
+if ($hb) {
+    $ans = Read-Host "A #heartbeat webhook URL is already saved. Replace it? (y/N)"
+    if ($ans -eq "y") { $hb = "" } else { $hb = "keep" }
+}
+while (-not $hb) {
+    $url = (Read-Host "Paste the Slack incoming-webhook URL for #heartbeat (a 'still alive' post every 30 min), or press Enter to skip").Trim()
+    if (-not $url) { $hb = "skip"; Write-Host "Skipped: no heartbeat posts until you run the installer again and add it." }
+    elseif ($url -match '^https://hooks\.slack\.com/') { $hb = $url } else { Write-Host "That doesn't look like a Slack webhook URL; try again." }
+}
+if ($hb -match '^https://') {
+    Set-Content -Path $HbWebhook -Value $hb -NoNewline -Encoding ascii
+    & $Py $Script --test-heartbeat
+    if ($LASTEXITCODE -ne 0) { Fail "Heartbeat test post failed. Check the #heartbeat webhook URL and run the installer again." }
+}
 
 # ------------------------------------------------------------------ 4. Webull
 Step 4 "Webull market data"
