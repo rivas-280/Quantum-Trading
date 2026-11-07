@@ -80,6 +80,15 @@ thresholds, lengths, timeframes, the loop interval and the ticker universe
    `lost` (`notify.lost_count` of them, last), plus one-off status messages (stopped for the
    day, market data failing, data back; `notify.status_count` of them, first). If a send fails, say so in one line and carry
    on; do not retry or post elsewhere.
+   `notify.method_count` of the messages (last) come from the daily long method
+   (setup / entry confirmed / take profit / exit, `daily_method` in the output);
+   `slack.alert_timeframes` / `alert_directions` limit which signal alerts are in
+   `notify` (default 4h + 1d, bullish). Dashboard settings in `state/settings.json`
+   override config.yaml at every scan.
+   `notify.charts` (and `notify.images` when the scanner posts directly with a bot
+   token) describe the chart for each alert; via the connector, post the text messages only.
+   The morning market outlook (monthly + weekly, `scan.py --outlook`) is posted by the
+   Windows scanner itself on weekday mornings; don't post it from a scan report.
    Never post when the market is closed or when `notify` is null.
 
 5. Do not place trades or tell the user to buy anything. Present setups as
@@ -126,7 +135,8 @@ edit `config.yaml` (it is commented) rather than the script. Useful knobs:
 - `rules.window_bars`: 1 (default) judges RSI/StochRSI/band on the current candle
   only, including the still-forming one; N > 1 also accepts extremes from the
   previous N-1 candles.
-- `rules.rsi.require`: `all` (RSI 7 **and** 14) or `any`.
+- `rules.rsi.require`: `lead` (default: RSI 7 past 30/70 with RSI 14 past
+  `lean_oversold`/`lean_overbought`, 40/60), `all` (RSI 7 **and** 14) or `any`.
 - `rules.macd.lookahead_bars` / `max_bars_since_cross`: how close or how recent the cross must be.
 - `rules.bollinger.mode`: `touch` (wick), `close`, or `cross`.
 - `scan_targets`: `underlying` (default), `leveraged`, or `both`.

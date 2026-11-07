@@ -37,6 +37,8 @@ CONTROL_FILE = SKILL_DIR / "state" / "control.json"
 DASHBOARD_FILE = SKILL_DIR / "state" / "dashboard.json"
 LOG_FILE = SKILL_DIR / "logs" / "scanner.log"
 SCAN_SCRIPT = SKILL_DIR / "scripts" / "scan.py"
+SETTINGS_FILE = SKILL_DIR / "state" / "settings.json"     # read by scan.py at every scan
+CONFIG_FILE = SKILL_DIR / "config.yaml"
 WEBULL_LOGIN_FILE = SKILL_DIR / "state" / "webull_login.json"
 WEBULL_TOKEN_FILE = SKILL_DIR / "state" / "webull_token" / "token.txt"
 SOURCE_NAMES = {"webull": "Webull", "yfinance": "Yahoo Finance", "yahoo": "Yahoo Finance", "csv": "CSV files"}
@@ -172,16 +174,179 @@ def row_tag(row: dict) -> str:
     return "plain"
 
 
+# ---------------------------------------------------------------- settings
+# What the Settings window shows: (dotted key in config.yaml, default if missing).
+SETTING_DEFAULTS = {
+    "slack.alert_timeframes": ["4h", "1d"], "slack.alert_directions": ["bull"], "slack.charts": True,
+    "slack.lost_messages": True, "daily_method.enabled": True, "daily_method.take_profit_note": True,
+    "rules.rsi.require": "lead", "outlook.enabled": True, "heartbeat.enabled": True,
+}
+
+
+def _dig(cfg: dict, key: str, default):
+    node = cfg
+    for part in key.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return default
+        node = node[part]
+    return node
+
+
+def config_defaults() -> dict:
+    """The values in config.yaml (what 'Reset' goes back to)."""
+    try:
+        import yaml
+        cfg = yaml.safe_load(CONFIG_FILE.read_text()) or {}
+    except Exception:
+        cfg = {}
+    return {k: _dig(cfg, k, v) for k, v in SETTING_DEFAULTS.items()}
+
+
+def current_settings() -> dict:
+    """config.yaml with the saved Settings on top."""
+    saved = read_json(SETTINGS_FILE)
+    return {**config_defaults(), **{k: v for k, v in saved.items() if k in SETTING_DEFAULTS}}
+
+
+def save_settings(values: dict) -> None:
+    """Save only what differs from config.yaml, so config.yaml edits still apply to the rest."""
+    base = config_defaults()
+    data = {k: v for k, v in values.items() if k in SETTING_DEFAULTS and v != base.get(k)}
+    SETTINGS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    tmp = SETTINGS_FILE.with_name(f"settings.json.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2))
+    for _ in range(20):
+        try:
+            os.replace(tmp, SETTINGS_FILE)
+            return
+        except PermissionError:
+            time.sleep(0.05)
+    raise OSError(f"Couldn't write {SETTINGS_FILE}")
+
+
+class SettingsWindow(tk.Toplevel):
+    """Choose what the scanner posts; saved to state/settings.json, used from the next scan."""
+
+    TFS = (("1h", "1 hour"), ("2h", "2 hours"), ("4h", "4 hours"), ("1d", "Daily"))
+    RSI_RULES = (("lead", "RSI 7 leads: RSI 7 past 30/70 with RSI 14 past 40/60"),
+                 ("all", "Both: RSI 7 and RSI 14 past 30/70"),
+                 ("any", "Either: RSI 7 or RSI 14 past 30/70"))
+
+    def __init__(self, master):
+        super().__init__(master)
+        self.title("Settings")
+        self.resizable(False, False)
+        v = current_settings()
+        f = ttk.Frame(self, padding=14)
+        f.pack(fill="both", expand=True)
+        row = 0
+
+        def head(text, note=""):
+            nonlocal row
+            ttk.Label(f, text=text, font=("Segoe UI", 10, "bold")).grid(row=row, column=0, columnspan=4, sticky="w",
+                                                                         pady=(10 if row else 0, 2))
+            row += 1
+            if note:
+                ttk.Label(f, text=note, foreground=GREY, wraplength=520, justify="left").grid(
+                    row=row, column=0, columnspan=4, sticky="w")
+                row += 1
+
+        head("Signal alerts posted to Slack",
+             "The dashboard always shows every setup; this only decides what's posted. In the back-test, 1h/2h and "
+             "bearish setups did no better than a random candle.")
+        self.tf = {}
+        for i, (key, label) in enumerate(self.TFS):
+            var = tk.BooleanVar(value=key in v["slack.alert_timeframes"])
+            ttk.Checkbutton(f, text=label, variable=var).grid(row=row, column=i, sticky="w")
+            self.tf[key] = var
+        row += 1
+        self.dirs = {}
+        for i, (key, label) in enumerate((("bull", "Bullish"), ("bear", "Bearish"))):
+            var = tk.BooleanVar(value=key in v["slack.alert_directions"])
+            ttk.Checkbutton(f, text=label, variable=var).grid(row=row, column=i, sticky="w")
+            self.dirs[key] = var
+        row += 1
+        self.flags = {}
+
+        def check(key, text, col=0, span=4):
+            nonlocal row
+            var = tk.BooleanVar(value=bool(v[key]))
+            ttk.Checkbutton(f, text=text, variable=var).grid(row=row, column=col, columnspan=span, sticky="w")
+            self.flags[key] = var
+            row += 1
+
+        check("slack.lost_messages", "\"Signal ended\" messages")
+        check("slack.charts", "Chart images with alerts (needs the Slack bot token)")
+
+        head("Daily long method", "Daily setup → entry when the 4h confirms (1h agrees) → exit when the daily MACD "
+                                  "crosses back down.")
+        check("daily_method.enabled", "Post daily long setups, confirmed entries and exits")
+        check("daily_method.take_profit_note", "Also post \"consider taking profit\" when the daily turns down "
+                                               "from overbought")
+
+        head("RSI rule for oversold / overbought")
+        self.rsi = tk.StringVar(value=v["rules.rsi.require"])
+        for key, label in self.RSI_RULES:
+            ttk.Radiobutton(f, text=label, value=key, variable=self.rsi).grid(row=row, column=0, columnspan=4, sticky="w")
+            row += 1
+
+        head("Other messages")
+        check("outlook.enabled", "Morning market outlook (weekdays 08:00 ET)")
+        check("heartbeat.enabled", "Heartbeat every 30 minutes")
+
+        self.note = ttk.Label(f, text="Changes apply from the next scan (within 15 minutes); no restart needed.",
+                              foreground=GREY)
+        self.note.grid(row=row, column=0, columnspan=4, sticky="w", pady=(12, 4))
+        row += 1
+        bar = ttk.Frame(f)
+        bar.grid(row=row, column=0, columnspan=4, sticky="w")
+        ttk.Button(bar, text="Save", command=self.save).pack(side="left")
+        ttk.Button(bar, text="Reset to config.yaml", command=self.reset).pack(side="left", padx=8)
+        ttk.Button(bar, text="Close", command=self.destroy).pack(side="left")
+
+    def values(self) -> dict:
+        out = {"slack.alert_timeframes": [k for k, _ in self.TFS if self.tf[k].get()],
+               "slack.alert_directions": [k for k in ("bull", "bear") if self.dirs[k].get()],
+               "rules.rsi.require": self.rsi.get()}
+        out.update({k: bool(var.get()) for k, var in self.flags.items()})
+        return out
+
+    def save(self):
+        vals = self.values()
+        if not vals["slack.alert_timeframes"] or not vals["slack.alert_directions"]:
+            if not messagebox.askyesno("Settings", "No timeframe or no direction is ticked, so no signal alerts "
+                                       "will be posted (the daily method still posts). Save anyway?", parent=self):
+                return
+        try:
+            save_settings(vals)
+        except OSError as exc:
+            messagebox.showerror("Settings", str(exc), parent=self)
+            return
+        self.note.configure(text="Saved. The scanner uses these from its next scan.", foreground=GREEN)
+
+    def reset(self):
+        try:
+            SETTINGS_FILE.unlink(missing_ok=True)
+        except OSError as exc:
+            messagebox.showerror("Settings", str(exc), parent=self)
+            return
+        self.destroy()
+        self.master.settings_win = SettingsWindow(self.master)
+
+
 def slack_text(d: dict) -> tuple[str, str]:
     """The dashboard's Slack line: alert webhook, then the heartbeat channel."""
     if not d.get("slack_webhook"):
         return "NO webhook saved, so nothing is posted. Run windows\\install.ps1 to add it.", RED
     text = "posting alerts and status messages via the saved webhook"
+    if d.get("charts"):
+        text += ("  ·  chart images on (bot token)" if d.get("slack_bot")
+                 else "  ·  no chart images (no bot token saved)")
     every, chan = d.get("heartbeat_every"), d.get("heartbeat_channel") or "#heartbeat"
     if not every:
         return text, ""
     if not d.get("heartbeat_webhook"):
-        return text + f"  ·  heartbeat: NO {chan} webhook saved (run windows\\install.ps1)", AMBER
+        return text + f"  ·  heartbeat: no webhook for {chan}", AMBER
     if d.get("heartbeat_error"):
         return text + f"  ·  heartbeat to {chan} FAILED: {d['heartbeat_error'][:80]}", RED
     t = parse_time(d.get("heartbeat_posted"))
@@ -354,14 +519,18 @@ class Dashboard(tk.Tk):
         self.btn_start = ttk.Button(buttons, text="▶  Start scanner", style="Big.TButton", command=self.start)
         self.btn_pause = ttk.Button(buttons, text="❚❚  Pause", style="Big.TButton", command=self.pause)
         self.btn_scan = ttk.Button(buttons, text="⟳  Scan now", style="Big.TButton", command=self.scan_now)
+        self.btn_restart = ttk.Button(buttons, text="↻  Restart", command=self.restart)
+        self.restarting = 0.0                   # time.time() a restart was requested, 0 = none
         self.btn_log = ttk.Button(buttons, text="Open log", command=self.open_log)
         self.btn_webull = ttk.Button(buttons, text="Connect Webull", command=self.connect_webull)
         self.btn_moves = ttk.Button(buttons, text="20 MA moves", command=self.open_moves)
+        self.btn_settings = ttk.Button(buttons, text="⚙  Settings", command=self.open_settings)
+        self.settings_win = None
         self.login_proc = None
         self.moves_win = None
         self.moves_seen = None
-        for i, b in enumerate((self.btn_start, self.btn_pause, self.btn_scan, self.btn_log, self.btn_webull,
-                               self.btn_moves)):
+        for i, b in enumerate((self.btn_start, self.btn_pause, self.btn_scan, self.btn_restart, self.btn_log,
+                               self.btn_webull, self.btn_moves, self.btn_settings)):
             b.grid(row=0, column=i, padx=(0, 8))
 
         info = ttk.Frame(self, padding=(14, 6, 14, 6))
@@ -454,6 +623,47 @@ class Dashboard(tk.Tk):
             else:
                 self.say("Starting the scanner… it takes about 10-20 seconds to come up.")
         self.after(500, self.refresh_once)
+
+    def restart(self):
+        """Ask the scanner to shut down cleanly, then start the task again, so it
+        runs the latest code and settings. No admin window needed."""
+        if not scanner_alive(self.data):
+            self.start()
+            return
+        try:
+            write_control(restart=now_et().isoformat(timespec="seconds"))
+        except OSError as exc:
+            messagebox.showerror("ETF Scanner", str(exc))
+            return
+        self.restarting = time.time()
+        self.btn_restart.state(["disabled"])
+        self.say("Restarting… the scanner stops after its current step, then starts again (Slack confirms both).",
+                 BLUE, 120)
+        self.after(1000, self._restart_wait)
+
+    def _restart_wait(self):
+        waited = time.time() - self.restarting
+        d = read_json(DASHBOARD_FILE)
+        stopped = d.get("state") == "stopped" or not scanner_alive(d)
+        if stopped and task_state() != "Running":
+            ok, out = run_task()
+            self.restarting = 0.0
+            self.task_checked = 0
+            self.btn_restart.state(["!disabled"])
+            if ok:
+                self.say("Starting the scanner again… it takes about 10-20 seconds to come up.")
+            else:
+                messagebox.showerror("ETF Scanner", f"The scanner stopped but couldn't be started again.\n\n{out}\n\n"
+                                     "Press Start, or run windows\\install.ps1 as Administrator.")
+            self.after(500, self.refresh_once)
+            return
+        if waited > (20 * 60 if d.get("state") == "scanning" else 120):
+            self.restarting = 0.0
+            self.btn_restart.state(["!disabled"])
+            self.say("The scanner didn't stop for the restart. Check the log, or run windows\\install.ps1 "
+                     "again as Administrator.", RED, 60)
+            return
+        self.after(1000, self._restart_wait)
 
     def pause(self):
         try:
@@ -550,6 +760,13 @@ class Dashboard(tk.Tk):
                 pass
         return text, ""
 
+    def open_settings(self):
+        if self.settings_win is not None and self.settings_win.winfo_exists():
+            self.settings_win.deiconify()
+            self.settings_win.lift()
+            return
+        self.settings_win = SettingsWindow(self)
+
     def open_moves(self):
         if self.moves_win is not None and self.moves_win.winfo_exists():
             self.moves_win.deiconify()
@@ -624,6 +841,8 @@ class Dashboard(tk.Tk):
                 sub = f"Scans every {interval} min during {hours}, Mon-Fri. Alerts go to Slack."
                 if d.get("last_result") == "market_closed":
                     sub = f"Outside scan hours ({hours}), waiting. " + sub
+        if self.restarting:
+            head, sub, color = "Restarting…", "Stopping the scanner, then starting it again.", BLUE
         self.status_dot.configure(fg=color)
         self.status_text.configure(text=head, foreground=color)
         self.status_sub.configure(text=sub)
@@ -632,6 +851,7 @@ class Dashboard(tk.Tk):
         self.btn_start.state(["disabled"] if running else ["!disabled"])
         self.btn_pause.state(["!disabled"] if alive and not want_paused else ["disabled"])
         self.btn_scan.state(["!disabled"] if alive and d.get("state") != "scanning" else ["disabled"])
+        self.btn_restart.state(["!disabled"] if alive and not self.restarting else ["disabled"])
 
         last_check = parse_time(d.get("last_check"))
         result = {"scanned": "scanned", "market_closed": "outside scan hours, skipped",

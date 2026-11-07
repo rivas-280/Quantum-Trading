@@ -44,6 +44,8 @@ import pandas as pd
 import yaml
 
 import ma_moves  # noqa: E402  (sibling module: 20 MA move tracking)
+import market_outlook  # noqa: E402  (morning monthly + weekly outlook)
+import daily_method  # noqa: E402  (daily long setup -> 4h-confirmed entry -> exit)
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = SKILL_DIR / "config.yaml"
@@ -53,6 +55,8 @@ CONTROL_FILE = SKILL_DIR / "state" / "control.json"      # written by the dashbo
 DASHBOARD_FILE = SKILL_DIR / "state" / "dashboard.json"  # written by --loop: heartbeat + last check
 WEBHOOK_FILE = SKILL_DIR / "slack_webhook_url.txt"   # git-ignored; or set SLACK_WEBHOOK_URL
 HEARTBEAT_WEBHOOK_FILE = SKILL_DIR / "slack_heartbeat_webhook_url.txt"   # or SLACK_HEARTBEAT_WEBHOOK_URL
+OUTLOOK_FILE = SKILL_DIR / "state" / "outlook.json"     # last morning outlook posted
+BOT_TOKEN_FILE = SKILL_DIR / "slack_bot_token.txt"     # xoxb-...; or SLACK_BOT_TOKEN (chart images)
 ET = ZoneInfo("America/New_York")
 SESSION_OPEN = dt.time(9, 30)        # regular trading hours
 SESSION_CLOSE = dt.time(16, 0)
@@ -228,6 +232,29 @@ def _recent(mask: pd.Series, window: int) -> bool:
     return bool(mask.iloc[-window:].fillna(False).astype(bool).any())
 
 
+def rsi_extreme(vals: dict, bull: bool, rule: dict):
+    """Is RSI oversold (bull) / overbought (bear)? `vals` = {length: Series or number}.
+    rule["require"]: all = every length past oversold/overbought; any = at least one;
+    lead = the fastest (shortest) length past it, and every slower one at least
+    leaning that way (past lean_oversold / lean_overbought, default 40 / 60) --
+    RSI 7 turns sooner, RSI 14 often doesn't reach 30 / 70 on the same move."""
+    lo, hi = float(rule.get("oversold", 30)), float(rule.get("overbought", 70))
+    past = (lambda v, lvl: v < lvl) if bull else (lambda v, lvl: v > lvl)
+    lens = sorted(vals)
+    mode = rule.get("require", "all")
+    if mode == "lead":
+        lean = float(rule.get("lean_oversold", 40)) if bull else float(rule.get("lean_overbought", 60))
+        out = past(vals[lens[0]], lo if bull else hi)
+        for n in lens[1:]:
+            out = out & past(vals[n], lean)
+        return out
+    masks = [past(vals[n], lo if bull else hi) for n in lens]
+    out = masks[0]
+    for mk in masks[1:]:
+        out = (out | mk) if mode == "any" else (out & mk)
+    return out
+
+
 def evaluate_direction(df: pd.DataFrame, direction: str, cfg: dict) -> dict:
     rules = cfg["rules"]
     window = max(1, int(rules.get("window_bars", 3)))
@@ -238,11 +265,7 @@ def evaluate_direction(df: pd.DataFrame, direction: str, cfg: dict) -> dict:
 
     r = rules["rsi"]
     if r.get("enabled", True):
-        level = float(r["oversold"] if bull else r["overbought"])
-        masks = [(df[f"rsi{n}"] < level) if bull else (df[f"rsi{n}"] > level) for n in rsi_lengths]
-        combined = masks[0]
-        for mk in masks[1:]:
-            combined = (combined & mk) if r.get("require", "all") == "all" else (combined | mk)
+        combined = rsi_extreme({n: df[f"rsi{n}"] for n in rsi_lengths}, bull, r)
         conditions["rsi"] = _recent(combined, window)
 
     s = rules["stochrsi"]
@@ -613,7 +636,7 @@ def run_scan(cfg: dict, only: set[str] | None, now: dt.datetime) -> dict:
                     raise RuntimeError(f"only {0 if bars is None else len(bars)} {tf} bars, need {need}")
                 check_price_jumps(bars, float(data_cfg.get("max_bar_change", 0.4)))
                 res = analyze(bars, cfg, keep_frame=True)
-                frames[(t, tf)] = res.pop("_frame")[ma_moves.FRAME_COLUMNS]
+                frames[(t, tf)] = res.pop("_frame")       # full indicator frame: 20 MA moves + chart images
                 res["live"] = bool(now < bar_end(bars.index[-1], tf, session_close))
                 res["extended_hours"] = bool(data_cfg.get("include_prepost")) and TIMEFRAMES[tf][1] < 1440
                 tf_results[tf] = res
@@ -944,16 +967,30 @@ def build_notification(scan: dict, cfg: dict) -> dict | None:
     if not slack.get("enabled") or not slack.get("channel_id"):
         return None
     levels = set(slack.get("levels") or ["SIGNAL"])
-    fresh = [a for a in scan.get("alerts", [])
-             if any(a["triggers"][tf] in levels for tf in a["new_triggers"])]
-    lost = scan.get("lost", []) if slack.get("lost_messages", True) else []
+    tfs = set(slack.get("alert_timeframes") or scan.get("timeframes") or [])
+    dirs = set(slack.get("alert_directions") or ["bull", "bear"])
+    fresh = [a for a in scan.get("alerts", []) if a["direction"] in dirs
+             and any(tf in tfs and a["triggers"][tf] in levels for tf in a["new_triggers"])]
+    lost = [g for g in scan.get("lost", []) if g["direction"] in dirs and set(g["lost"]) & tfs] \
+        if slack.get("lost_messages", True) else []
     if not fresh and not lost:
         return None
     now = dt.datetime.fromisoformat(scan["scanned_at"]) if scan.get("scanned_at") else dt.datetime.now(tz=ET)
     return {"channel_id": slack["channel_id"], "channel_name": slack.get("channel_name"),
             "count": len(fresh) + len(lost), "lost_count": len(lost),
             "messages": [alert_message(a, cfg, scan["timeframes"]) for a in fresh]
-                        + [lost_message(g, cfg, scan["timeframes"], now) for g in lost]}
+                        + [lost_message(g, cfg, scan["timeframes"], now) for g in lost],
+            "charts": [chart_target(a, levels, [t for t in scan["timeframes"] if t in tfs]) for a in fresh]
+                      + [None] * len(lost)}
+
+
+def chart_target(a: dict, levels: set, timeframes: list[str]) -> dict:
+    """Which chart goes with an alert: its first newly triggered timeframe at an alert level."""
+    tf = next(t for t in timeframes if t in a["new_triggers"] and a["triggers"][t] in levels)
+    return {"ticker": a["ticker"], "timeframe": tf, "direction": a["direction"], "level": a["triggers"][tf],
+            "name": a.get("name", a["ticker"]),
+            "funds": ", ".join(e["ticker"] if e.get("leverage") is None else f"{e['ticker']} ({abs(e['leverage']):g}x)"
+                               for e in a["trade"])}
 
 
 def format_text(scan: dict, cfg: dict, show_all: bool) -> str:
@@ -1029,6 +1066,44 @@ def format_text(scan: dict, cfg: dict, show_all: bool) -> str:
 def load_config(path: Path) -> dict:
     with open(path) as fh:
         return yaml.safe_load(fh)
+
+
+# Settings the dashboard's Settings window can change. Saved in state/settings.json
+# as {dotted.key: value}; applied over config.yaml at the start of every scan, so a
+# change takes effect at the next scan without a restart.
+SETTINGS_FILE = SKILL_DIR / "state" / "settings.json"
+EDITABLE_SETTINGS = {
+    "slack.alert_timeframes": list, "slack.alert_directions": list, "slack.charts": bool,
+    "slack.lost_messages": bool, "daily_method.enabled": bool, "daily_method.take_profit_note": bool,
+    "rules.rsi.require": str, "outlook.enabled": bool, "heartbeat.enabled": bool,
+}
+
+
+def read_settings() -> dict:
+    data = _read_json(SETTINGS_FILE)
+    return {k: v for k, v in data.items() if k in EDITABLE_SETTINGS and isinstance(v, EDITABLE_SETTINGS[k])}
+
+
+def get_setting(cfg: dict, key: str, default=None):
+    node = cfg
+    for part in key.split("."):
+        if not isinstance(node, dict) or part not in node:
+            return default
+        node = node[part]
+    return node
+
+
+def apply_settings(cfg: dict, overrides: dict | None = None) -> dict:
+    """config.yaml with the dashboard's settings on top (a copy; cfg is not changed)."""
+    import copy
+    out = copy.deepcopy(cfg)
+    for key, value in (read_settings() if overrides is None else overrides).items():
+        node = out
+        *parents, last = key.split(".")
+        for part in parents:
+            node = node.setdefault(part, {})
+        node[last] = value
+    return out
 
 
 def seconds_until_next_run(now: dt.datetime, interval_min: int, align: bool, delay: int) -> float:
@@ -1119,8 +1194,9 @@ def combine_notify(cfg: dict, status_msgs: list[str], signals: dict | None) -> d
     slack = cfg.get("slack") or {}
     if not msgs or not slack.get("channel_id"):
         return None
+    charts = [None] * len(status_msgs) + list((signals or {}).get("charts") or [None] * (len(msgs) - len(status_msgs)))
     return {"channel_id": slack["channel_id"], "channel_name": slack.get("channel_name"),
-            "count": len(msgs), "status_count": len(status_msgs), "messages": msgs}
+            "count": len(msgs), "status_count": len(status_msgs), "messages": msgs, "charts": charts}
 
 
 def track_ma_moves(scan: dict, cfg: dict, frames: dict, now: dt.datetime) -> None:
@@ -1148,7 +1224,49 @@ def track_ma_moves(scan: dict, cfg: dict, frames: dict, now: dt.datetime) -> Non
                         "open": len(store["open"]), "summary": ma_moves.summarize(store["closed"])["all"]}
 
 
+def run_daily_method(scan: dict, cfg: dict, frames: dict, now: dt.datetime) -> list[dict]:
+    """Advance the daily long method (daily_method.py); returns its notes."""
+    if not daily_method.settings(cfg)["enabled"]:
+        return []
+    meta = {r["ticker"]: {"name": r.get("name", r["ticker"]),
+                          "funds": ", ".join(e["ticker"] if e.get("leverage") is None else
+                                             f"{e['ticker']} ({abs(e['leverage']):g}x)" for e in r.get("trade_bull", []))}
+            for r in scan["results"]}
+    try:
+        store = daily_method.load()
+        notes = daily_method.update(store, frames, meta, cfg, now)
+        daily_method.save(store)
+    except Exception as exc:              # never let it break a scan
+        print(f"{now.astimezone(ET):%Y-%m-%d %H:%M} daily method failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+        return []
+    for n in notes:
+        print(f"{now.astimezone(ET):%Y-%m-%d %H:%M} daily method: {n['ticker']} {n['kind']}", file=sys.stderr, flush=True)
+    scan["daily_method"] = {"notes": [{"ticker": n["ticker"], "kind": n["kind"]} for n in notes],
+                            "active": store["active"]}
+    return notes
+
+
+def merge_method_notes(signals: dict | None, notes: list[dict], cfg: dict, meta: dict) -> dict | None:
+    """Add the daily method's notes to the Slack notification (after the alerts)."""
+    slack = cfg.get("slack") or {}
+    if not notes or not slack.get("enabled") or not slack.get("channel_id"):
+        return signals
+    out = dict(signals or {"channel_id": slack["channel_id"], "channel_name": slack.get("channel_name"),
+                           "count": 0, "messages": [], "charts": []})
+    out["messages"] = list(out.get("messages") or []) + [n["text"] for n in notes]
+    out["charts"] = list(out.get("charts") or [None] * (len(out["messages"]) - len(notes))) + [
+        None if not (n.get("chart") and daily_method.settings(cfg)["charts"]) else
+        {"ticker": n["ticker"], "timeframe": n["chart"]["timeframe"], "direction": "bull", "level": n["chart"]["level"],
+         "name": meta.get(n["ticker"], {}).get("name", n["ticker"]), "funds": meta.get(n["ticker"], {}).get("funds", "")}
+        for n in notes]
+    out["count"] = len(out["messages"])
+    out["method_count"] = len(notes)
+    return out
+
+
 def scan_once(cfg: dict, args) -> dict:
+    cfg = apply_settings(cfg)                # the dashboard's Settings, re-read every scan
     now = dt.datetime.now(tz=ET)
     extended = bool(cfg["data"].get("include_prepost"))
     gated = cfg.get("market_hours_only", True) and not args.force
@@ -1165,8 +1283,49 @@ def scan_once(cfg: dict, args) -> dict:
     if not args.no_state:
         track_ma_moves(scan, cfg, frames, now)
     msgs = update_status(now, cfg, scan) if track else []
-    scan["notify"] = combine_notify(cfg, msgs, build_notification(scan, cfg))
+    signals = build_notification(scan, cfg)
+    if not args.no_state:
+        notes = run_daily_method(scan, cfg, frames, now)
+        meta = {r["ticker"]: {"name": r.get("name", r["ticker"]),
+                              "funds": ", ".join(f"{e['ticker']} ({abs(e['leverage']):g}x)" for e in r.get("trade_bull", [])
+                                                 if e.get("leverage") is not None)} for r in scan["results"]}
+        signals = merge_method_notes(signals, notes, cfg, meta)
+    scan["notify"] = combine_notify(cfg, msgs, signals)
+    if getattr(args, "post_slack", False):
+        attach_charts(scan, cfg, frames)
     return scan
+
+
+def charts_enabled(cfg: dict) -> bool:
+    return bool((cfg.get("slack") or {}).get("charts", True))
+
+
+def attach_charts(scan: dict, cfg: dict, frames: dict) -> None:
+    """Draw a PNG for each alert in notify that has a chart target (only when a
+    bot token can upload it); paths go in notify["images"], parallel to messages."""
+    note = scan.get("notify")
+    if not note or not any(note.get("charts") or []) or not charts_enabled(cfg) or not bot_token():
+        return
+    import snapshot
+    bars = int((cfg.get("slack") or {}).get("chart_bars", 90))
+    source = {"webull": "Webull", "yfinance": "Yahoo Finance"}.get(scan.get("source"), scan.get("source") or "")
+    images = []
+    for target in note["charts"]:
+        frame = frames.get((target["ticker"], target["timeframe"])) if target else None
+        if frame is None:
+            images.append(None)
+            continue
+        try:
+            images.append(str(snapshot.render(frame, target["ticker"], target["timeframe"], cfg,
+                                              direction=target["direction"], level=target["level"],
+                                              name=target["name"], funds=target["funds"], source=source,
+                                              bars=bars)))
+        except Exception as exc:               # a chart must never cost an alert
+            print(f"Chart for {target['ticker']} {target['timeframe']} failed: {type(exc).__name__}: {exc}",
+                  file=sys.stderr, flush=True)
+            images.append(None)
+    note["images"] = images
+    snapshot.cleanup()
 
 
 # ---------------------------------------------------------------- direct Slack posting
@@ -1180,17 +1339,67 @@ def webhook_url() -> str | None:
     return url or None
 
 
-def heartbeat_webhook_url() -> str | None:
-    url = os.environ.get("SLACK_HEARTBEAT_WEBHOOK_URL", "").strip()
-    if not url and HEARTBEAT_WEBHOOK_FILE.exists():
-        url = HEARTBEAT_WEBHOOK_FILE.read_text().strip()
-    return url or None
+def bot_token() -> str | None:
+    tok = os.environ.get("SLACK_BOT_TOKEN", "").strip()
+    if not tok and BOT_TOKEN_FILE.exists():
+        tok = BOT_TOKEN_FILE.read_text().strip()
+    return tok or None
+
+
+def slack_api(token: str, method: str, **kw) -> dict:
+    """Call a Slack Web API method; raises RuntimeError with Slack's error code."""
+    import requests
+    r = requests.post(f"https://slack.com/api/{method}", headers={"Authorization": f"Bearer {token}"},
+                      timeout=30, **kw)
+    try:
+        body = r.json()
+    except ValueError:
+        raise RuntimeError(f"{method}: HTTP {r.status_code}") from None
+    if not body.get("ok"):
+        raise RuntimeError(f"{method}: {body.get('error', 'failed')}")
+    return body
+
+
+def upload_image(token: str, channel_id: str, path: str | Path, comment: str, title: str = "") -> None:
+    """Post an image with `comment` (Slack mrkdwn) as its message, via the bot."""
+    import requests
+    data = Path(path).read_bytes()
+    up = slack_api(token, "files.getUploadURLExternal", data={"filename": Path(path).name, "length": len(data)})
+    r = requests.post(up["upload_url"], files={"file": (Path(path).name, data, "image/png")}, timeout=60)
+    if r.status_code != 200:
+        raise RuntimeError(f"upload: HTTP {r.status_code}")
+    slack_api(token, "files.completeUploadExternal",
+              json={"files": [{"id": up["file_id"], "title": title or Path(path).stem}],
+                    "channel_id": channel_id, "initial_comment": comment})
+
+
+def bot_post(token: str, channel_id: str, text: str) -> list[str]:
+    try:
+        slack_api(token, "chat.postMessage", json={"channel": channel_id, "text": to_slack_mrkdwn(text)})
+        return []
+    except Exception as exc:
+        return [f"{type(exc).__name__}: {exc}"]
+
+
+def heartbeat_target(cfg: dict) -> tuple[str, str] | None:
+    """Where heartbeats go: a #heartbeat webhook if saved, else the bot token
+    (posts to heartbeat.channel_id), else the main webhook asking for the channel."""
+    own = os.environ.get("SLACK_HEARTBEAT_WEBHOOK_URL", "").strip()
+    if not own and HEARTBEAT_WEBHOOK_FILE.exists():
+        own = HEARTBEAT_WEBHOOK_FILE.read_text().strip()
+    if own:
+        return ("webhook", own)
+    tok = bot_token()
+    if tok and (cfg.get("heartbeat") or {}).get("channel_id"):
+        return ("bot", tok)
+    main = webhook_url()
+    return ("webhook", main) if main else None
 
 
 def heartbeat_settings(cfg: dict) -> dict:
     h = cfg.get("heartbeat") or {}
     return {"enabled": bool(h.get("enabled", True)), "every_minutes": max(1, int(h.get("every_minutes", 30))),
-            "channel_name": h.get("channel_name") or "#heartbeat"}
+            "channel_name": h.get("channel_name") or "#heartbeat", "channel_id": h.get("channel_id")}
 
 
 def next_heartbeat(now: dt.datetime, every: int) -> dt.datetime:
@@ -1261,13 +1470,16 @@ def to_slack_mrkdwn(md: str) -> str:
     return "\n".join(out)
 
 
-def post_to_slack(messages: list[str], url: str) -> list[str]:
-    """Post each message to a Slack incoming webhook; return error strings."""
+def post_to_slack(messages: list[str], url: str, channel: str | None = None) -> list[str]:
+    """Post each message to a Slack incoming webhook; return error strings.
+    `channel` asks for another channel than the webhook's own (honored by
+    webhooks that allow it; a Slack app's webhook always posts to its own)."""
     import requests
     errors = []
     for m in messages:
+        body = {"text": to_slack_mrkdwn(m), **({"channel": channel} if channel else {})}
         try:
-            r = requests.post(url, json={"text": to_slack_mrkdwn(m)}, timeout=20)
+            r = requests.post(url, json=body, timeout=20)
             if r.status_code != 200:
                 errors.append(f"HTTP {r.status_code}: {r.text[:120]}")
         except Exception as exc:
@@ -1278,16 +1490,32 @@ def post_to_slack(messages: list[str], url: str) -> list[str]:
 def deliver(scan: dict, args) -> None:
     if not getattr(args, "post_slack", False):
         return
-    msgs = (scan.get("notify") or {}).get("messages") or []
+    note = scan.get("notify") or {}
+    msgs = note.get("messages") or []
     if not msgs:
         return
-    url = webhook_url()
-    if not url:
+    images = list(note.get("images") or []) + [None] * len(msgs)
+    url, token = webhook_url(), bot_token()
+    if not url and not (token and any(images)):
         print("--post-slack: no webhook URL (set SLACK_WEBHOOK_URL or create "
               f"{WEBHOOK_FILE.name}); {len(msgs)} message(s) not sent", file=sys.stderr, flush=True)
         return
-    errors = post_to_slack(msgs, url)
-    scan["posted"] = len(msgs) - len(errors)
+    posted, errors = 0, []
+    for msg, image in zip(msgs, images):
+        if image and token:
+            try:
+                upload_image(token, note["channel_id"], image, to_slack_mrkdwn(msg), Path(image).stem)
+                posted += 1
+                continue
+            except Exception as exc:             # fall back to the text alert
+                print(f"Chart upload failed ({exc}); posting the alert as text.", file=sys.stderr, flush=True)
+        if not url:
+            errors.append(f"no webhook URL (set SLACK_WEBHOOK_URL or create {WEBHOOK_FILE.name})")
+            continue
+        errs = post_to_slack([msg], url)
+        errors += errs
+        posted += 0 if errs else 1
+    scan["posted"] = posted
     for e in errors:
         print(f"Slack post failed: {e}", file=sys.stderr, flush=True)
 
@@ -1305,6 +1533,9 @@ def lifecycle_message(cfg: dict, event: str, interval: int, paused: bool = False
     if event == "start":
         return (f":arrow_forward: **ETF scanner started** on {host} · {now:%a %b %d %H:%M} ET · "
                 f"scanning every {interval} min during {hours}.")
+    if event == "restart":
+        return (f":arrows_counterclockwise: **ETF scanner restarting** on {host} · {now:%a %b %d %H:%M} ET, "
+                "from the dashboard. It's back in a few seconds.")
     if event == "pause":
         return (f":double_vertical_bar: **ETF scanner paused** on {host} · {now:%a %b %d %H:%M} ET, "
                 "from the dashboard. No scans or alerts until it's started again.")
@@ -1333,6 +1564,41 @@ def emit(scan: dict, cfg: dict, args) -> None:
         print(format_text(scan, cfg, args.all), flush=True)
 
 
+# ---------------------------------------------------------------- morning outlook
+def run_outlook(cfg: dict, post: bool, now: dt.datetime | None = None) -> dict:
+    """Build the monthly + weekly market outlook (market_outlook.py); post it to
+    the alert channel when `post` (with a monthly chart if a bot token is saved)."""
+    now = now or dt.datetime.now(tz=ET)
+    out = market_outlook.build(cfg, lambda t, interval, period: fetch_yfinance(t, interval, period, False), now)
+    out["posted"] = False
+    if not post:
+        return out
+    slack = cfg.get("slack") or {}
+    token, url = bot_token(), webhook_url()
+    t = out["chart_ticker"]
+    if token and t and market_outlook.settings(cfg)["chart"] and charts_enabled(cfg):
+        try:
+            import snapshot
+            path = snapshot.render(out["frames"][t], t, "1mo", cfg, direction="bear" if out["chart_side"] == "top" else "bull",
+                                   level="TOP SETUP" if out["chart_side"] == "top" else "BOTTOM SETUP",
+                                   name=next((x["name"] for x in out["indexes"] if x["ticker"] == t), ""),
+                                   source="Yahoo Finance", bars=72)
+            upload_image(token, slack["channel_id"], path, to_slack_mrkdwn(out["text"]), f"{t} monthly")
+            out["posted"] = True
+            return out
+        except Exception as exc:
+            print(f"Outlook chart upload failed ({exc}); posting as text.", file=sys.stderr, flush=True)
+    if url:
+        errs = post_to_slack([out["text"]], url)
+        out["posted"] = not errs
+        for e in errs:
+            print(f"Outlook post failed: {e}", file=sys.stderr, flush=True)
+    elif token:
+        errs = bot_post(token, slack["channel_id"], out["text"])
+        out["posted"] = not errs
+    return out
+
+
 # ---------------------------------------------------------------- dashboard link
 # The --loop scanner and the desktop dashboard (dashboard.py) talk through two
 # small JSON files in state/: the dashboard writes control.json (pause, scan
@@ -1358,7 +1624,7 @@ def write_json_atomic(path: Path, data: dict) -> None:
 
 def read_control() -> dict:
     c = _read_json(CONTROL_FILE)
-    return {"paused": bool(c.get("paused", False)), "scan_now": c.get("scan_now")}
+    return {"paused": bool(c.get("paused", False)), "scan_now": c.get("scan_now"), "restart": c.get("restart")}
 
 
 def scan_summary(scan: dict, forced: bool = False) -> dict:
@@ -1419,7 +1685,8 @@ class LoopStatus:
             "pid": os.getpid(), "host": socket.gethostname(), "started_at": now,
             "interval_minutes": interval,
             "hours": "04:00-20:00 ET" if cfg["data"].get("include_prepost") else "09:30-16:00 ET",
-            "slack_webhook": bool(webhook_url()), "heartbeat_webhook": bool(heartbeat_webhook_url()),
+            "slack_webhook": bool(webhook_url()), "heartbeat_webhook": bool(heartbeat_target(cfg)),
+            "slack_bot": bool(bot_token()), "charts": charts_enabled(cfg),
             "heartbeat_channel": heartbeat_settings(cfg)["channel_name"],
             "heartbeat_every": heartbeat_settings(cfg)["every_minutes"] if heartbeat_settings(cfg)["enabled"] else None,
             "heartbeat_posted": None, "heartbeat_error": None,
@@ -1427,6 +1694,7 @@ class LoopStatus:
             "last_check": None, "last_result": None, "message": None, "next_check": None,
             "last_scan": previous.get("last_scan"),       # keep showing results across restarts
             "recent_lost": previous.get("recent_lost") or [],
+            "outlook": previous.get("outlook"),
             "scan_now_handled": None, "stopped_at": None,
         }
         self.saved = 0.0
@@ -1458,22 +1726,55 @@ def run_loop(cfg: dict, args) -> int:
         return dt.datetime.now(tz=ET).isoformat(timespec="seconds")
 
     hb = heartbeat_settings(cfg)
-    hb_url = heartbeat_webhook_url() if args.post_slack and hb["enabled"] else None
-    if args.post_slack and hb["enabled"] and not hb_url:
-        print(f"No heartbeat webhook (set SLACK_HEARTBEAT_WEBHOOK_URL or create {HEARTBEAT_WEBHOOK_FILE.name}); "
-              f"not posting to {hb['channel_name']}.", file=sys.stderr, flush=True)
-    next_hb = next_heartbeat(dt.datetime.now(tz=ET), hb["every_minutes"])
+    hb_route = heartbeat_target(cfg) if args.post_slack else None   # on/off is checked when posting
+    if args.post_slack and hb["enabled"] and not hb_route:
+        print(f"No Slack webhook saved; not posting heartbeats to {hb['channel_name']}.", file=sys.stderr, flush=True)
+    next_hb = dt.datetime.now(tz=ET)        # first heartbeat right after the first check, then on the clock
 
     def heartbeat() -> None:
         now = dt.datetime.now(tz=ET)
-        errs = post_to_slack([heartbeat_message(status.data, now)], hb_url)
+        if not heartbeat_settings(apply_settings(cfg))["enabled"]:      # switched off in the dashboard
+            return
+        kind, dest = hb_route
+        text = heartbeat_message(status.data, now)
+        errs = (bot_post(dest, hb["channel_id"], text) if kind == "bot"
+                else post_to_slack([text], dest, hb["channel_name"]))
         for err in errs:
             print(f"{now:%Y-%m-%d %H:%M} Heartbeat post failed: {err}", file=sys.stderr, flush=True)
         status.save(heartbeat_posted=None if errs else stamp(), heartbeat_error=errs[0][:200] if errs else None)
 
+    oo = market_outlook.settings(cfg)
+    outlook_state = _read_json(OUTLOOK_FILE)
+    outlook_tried = 0.0                     # time.time() of the last failed attempt
+
+    def outlook() -> None:
+        nonlocal outlook_tried
+        now = dt.datetime.now(tz=ET)
+        try:
+            live_cfg = apply_settings(cfg)
+            if not market_outlook.settings(live_cfg)["enabled"]:          # switched off in the dashboard
+                outlook_tried = time.time()
+                return
+            out = run_outlook(live_cfg, post=True, now=now)
+        except Exception as exc:
+            outlook_tried = time.time()
+            print(f"{now:%Y-%m-%d %H:%M} Morning outlook failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
+            return
+        if out["posted"]:
+            outlook_state.update(last_posted=now.date().isoformat(), risk=out["verdict"]["risk"],
+                                 bottom=out["verdict"]["bottom"], at=now.isoformat(timespec="seconds"))
+            write_json_atomic(OUTLOOK_FILE, outlook_state)
+            status.save(outlook=dict(outlook_state))
+            print(f"{now:%Y-%m-%d %H:%M} Morning outlook posted: pullback risk {out['verdict']['risk']}"
+                  + (f", bottom {out['verdict']['bottom']}" if out["verdict"]["bottom"] else ""),
+                  file=sys.stderr, flush=True)
+        else:
+            outlook_tried = time.time()
+
     control = read_control()
     paused = control["paused"]
     handled = control["scan_now"]          # ignore requests made before this start
+    restart_handled = control["restart"]
     status = LoopStatus(cfg, interval, paused)
     status.save(scan_now_handled=handled)
     slack("start", paused)
@@ -1514,6 +1815,12 @@ def run_loop(cfg: dict, args) -> int:
                 status.save(paused=paused)
                 if not paused:
                     next_run = time.time()   # resume -> check right away
+            if control["restart"] and control["restart"] != restart_handled:
+                print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} Restart requested from the dashboard.",
+                      file=sys.stderr, flush=True)
+                slack("restart")
+                status.save(state="stopped", stopped_at=stamp(), restart_handled=control["restart"])
+                return 0                        # the dashboard starts the task again
             if control["scan_now"] and control["scan_now"] != handled:
                 handled = control["scan_now"]
                 print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} Scan requested from the dashboard.",
@@ -1530,8 +1837,11 @@ def run_loop(cfg: dict, args) -> int:
                 status.save(next_check=dt.datetime.fromtimestamp(next_run, tz=ET).isoformat(timespec="seconds"))
             elif time.monotonic() - status.saved >= HEARTBEAT_SECONDS:
                 status.save()
+            if (args.post_slack and not paused and time.time() - outlook_tried > 900
+                    and market_outlook.due(dt.datetime.now(tz=ET), outlook_state.get("last_posted"), oo["time"])):
+                outlook()                       # weekday mornings; retried every 15 min if it fails
             if dt.datetime.now(tz=ET) >= next_hb:
-                if hb_url:
+                if hb_route:
                     heartbeat()
                 next_hb = next_heartbeat(dt.datetime.now(tz=ET), hb["every_minutes"])
             time.sleep(max(0.2, min(POLL_SECONDS, next_run - time.time())))
@@ -1560,6 +1870,10 @@ def main(argv=None) -> int:
     p.add_argument("--test-slack", action="store_true", help="post one test message via the webhook and exit")
     p.add_argument("--test-heartbeat", action="store_true",
                    help="post one test message via the heartbeat webhook (#heartbeat) and exit")
+    p.add_argument("--outlook", action="store_true",
+                   help="print the monthly + weekly market outlook (with --post-slack: also post it) and exit")
+    p.add_argument("--test-chart", metavar="TICKER[:TF]",
+                   help="draw one chart (e.g. SPY:4h) and post it via the Slack bot token, then exit")
     p.add_argument("--webull-login", action="store_true",
                    help="log in to the Webull OpenAPI (approve the request in the Webull app), check data access, and exit")
     p.add_argument("--ma-moves", action="store_true",
@@ -1590,17 +1904,49 @@ def main(argv=None) -> int:
         return 1 if errs else 0
 
     if args.test_heartbeat:
-        url = heartbeat_webhook_url()
-        if not url:
-            print(f"No heartbeat webhook URL: set SLACK_HEARTBEAT_WEBHOOK_URL or create {HEARTBEAT_WEBHOOK_FILE}",
-                  file=sys.stderr)
+        route = heartbeat_target(cfg)
+        if not route:
+            print(f"No webhook URL: set SLACK_WEBHOOK_URL or create {WEBHOOK_FILE}", file=sys.stderr)
             return 2
         hb = heartbeat_settings(cfg)
-        errs = post_to_slack([f":white_check_mark: **ETF scanner heartbeat test** from {socket.gethostname()} · "
-                              f"{dt.datetime.now(tz=ET):%H:%M} ET. A heartbeat will be posted here every "
-                              f"{hb['every_minutes']} min while the scanner runs."], url)
-        print("\n".join(errs) or "Heartbeat test message posted.", file=sys.stderr if errs else sys.stdout)
+        text = (f":white_check_mark: **ETF scanner heartbeat test** from {socket.gethostname()} · "
+                f"{dt.datetime.now(tz=ET):%H:%M} ET. A heartbeat will be posted here every "
+                f"{hb['every_minutes']} min while the scanner runs.")
+        errs = (bot_post(route[1], hb["channel_id"], text) if route[0] == "bot"
+                else post_to_slack([text], route[1], hb["channel_name"]))
+        print("\n".join(errs) or f"Heartbeat test message posted (via {'the bot' if route[0] == 'bot' else 'webhook'}).",
+              file=sys.stderr if errs else sys.stdout)
         return 1 if errs else 0
+
+    if args.outlook:
+        out = run_outlook(cfg, post=bool(args.post_slack))
+        print(out["text"], flush=True)
+        if args.post_slack:
+            print("Posted." if out["posted"] else "Not posted (see above).", file=sys.stderr)
+        return 0
+
+    if args.test_chart:
+        token = bot_token()
+        if not token:
+            print(f"No bot token: set SLACK_BOT_TOKEN or create {BOT_TOKEN_FILE}", file=sys.stderr)
+            return 2
+        ticker, _, tf = args.test_chart.upper().partition(":")
+        tf = (tf or "1h").lower()
+        import snapshot
+        bars = load_bars(ticker, [tf], cfg["data"], None)[tf]
+        frame = compute_indicators(bars, cfg["indicators"])
+        path = snapshot.render(frame, ticker, tf, cfg, direction="bull", level="TEST", name=ticker,
+                               source=cfg["data"].get("source", ""),
+                               bars=int((cfg.get("slack") or {}).get("chart_bars", 90)))
+        try:
+            upload_image(token, cfg["slack"]["channel_id"], path,
+                         f":white_check_mark: *Chart test* from {socket.gethostname()}: {ticker} {tf}. "
+                         "New SIGNAL alerts will come with a chart like this.", f"{ticker} {tf} test")
+        except Exception as exc:
+            print(f"Chart upload failed: {exc}", file=sys.stderr)
+            return 1
+        print(f"Chart posted to {cfg['slack'].get('channel_name', 'the alert channel')} ({path}).")
+        return 0
 
     if args.webull_login:
         import webull_source as wb

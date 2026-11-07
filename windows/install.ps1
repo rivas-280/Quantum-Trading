@@ -8,7 +8,7 @@
   What it does (safe to run again; it updates the existing install):
     1. Finds Python 3.11+ (offers to install it with winget if missing)
     2. Creates a private Python environment and installs the scanner's packages
-    3. Saves your Slack webhook URL (and optionally a #heartbeat one) and posts a test message
+    3. Saves your Slack webhook URL and posts test messages (#etf-scanner, #heartbeat)
     4. Saves your Webull OpenAPI App Key/Secret and connects to Webull (approve it in the Webull app)
     5. Optionally stops this PC from sleeping while plugged in
     6. Registers the scheduled task "ETF Signal Scanner", which starts the scanner
@@ -110,23 +110,30 @@ Set-Content -Path $Webhook -Value $current -NoNewline -Encoding ascii
 & $Py $Script --test-slack
 if ($LASTEXITCODE -ne 0) { Fail "Slack test post failed. Check the webhook URL and run the installer again." }
 
-# Heartbeat: a separate webhook, because a Slack webhook only posts to one channel.
-$HbWebhook = Join-Path $Skill "slack_heartbeat_webhook_url.txt"
-$hb = if (Test-Path $HbWebhook) { (Get-Content $HbWebhook -Raw).Trim() } else { "" }
-if ($hb) {
-    $ans = Read-Host "A #heartbeat webhook URL is already saved. Replace it? (y/N)"
-    if ($ans -eq "y") { $hb = "" } else { $hb = "keep" }
+# Bot token (optional): lets alerts carry a chart image; webhooks can't upload files.
+$BotToken = Join-Path $Skill "slack_bot_token.txt"
+$haveBot = (Test-Path $BotToken) -and ((Get-Content $BotToken -Raw).Trim() -match '^xoxb-')
+if ($haveBot) {
+    $ans = Read-Host "A Slack bot token is already saved (chart images). Replace it? (y/N)"
+    if ($ans -eq "y") { $haveBot = $false }
 }
-while (-not $hb) {
-    $url = (Read-Host "Paste the Slack incoming-webhook URL for #heartbeat (a 'still alive' post every 30 min), or press Enter to skip").Trim()
-    if (-not $url) { $hb = "skip"; Write-Host "Skipped: no heartbeat posts until you run the installer again and add it." }
-    elseif ($url -match '^https://hooks\.slack\.com/') { $hb = $url } else { Write-Host "That doesn't look like a Slack webhook URL; try again." }
+if (-not $haveBot) {
+    Write-Host "Optional: paste the ETF Scanner app's Bot User OAuth Token (xoxb-..., scopes files:write + chat:write)"
+    Write-Host "so signal alerts come with a chart. Press Enter to skip. (Typed hidden.)"
+    $sec = Read-Host "Bot token" -AsSecureString
+    $tok = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)).Trim()
+    if ($tok -match '^xoxb-') {
+        Set-Content -Path $BotToken -Value $tok -NoNewline -Encoding ascii
+        & $Py $Script --test-chart SPY:1h
+        if ($LASTEXITCODE -ne 0) { Write-Host "Chart test failed; alerts still post as text. See windows\README.md." -ForegroundColor Yellow }
+    } elseif ($tok) { Write-Host "That isn't a bot token (should start with xoxb-); skipped." -ForegroundColor Yellow }
+    else { Write-Host "Skipped: alerts post as text." }
 }
-if ($hb -match '^https://') {
-    Set-Content -Path $HbWebhook -Value $hb -NoNewline -Encoding ascii
-    & $Py $Script --test-heartbeat
-    if ($LASTEXITCODE -ne 0) { Fail "Heartbeat test post failed. Check the #heartbeat webhook URL and run the installer again." }
-}
+
+# Heartbeat: the #heartbeat webhook if saved, else the bot token, else the alert webhook.
+& $Py $Script --test-heartbeat
+if ($LASTEXITCODE -ne 0) { Write-Host "Heartbeat test post failed; alerts still work. See windows\README.md." -ForegroundColor Yellow }
+else { Write-Host "Check that the heartbeat test landed in #heartbeat (not #etf-scanner)." }
 
 # ------------------------------------------------------------------ 4. Webull
 Step 4 "Webull market data"

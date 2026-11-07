@@ -19,8 +19,26 @@ post into one channel.
 4. Click **Add New Webhook to Workspace**, choose **#etf-scanner**, click **Allow**.
 5. Copy the webhook URL (it starts with `https://hooks.slack.com/services/`).
    Treat it like a password: anyone with it can post to the channel.
-6. For the heartbeat (optional): click **Add New Webhook to Workspace** again,
-   choose **#heartbeat**, click **Allow**, and copy that second URL too.
+
+## 1a. Chart images in alerts (optional)
+
+Webhooks can only post text. For each new SIGNAL alert to come with a chart
+(candles, Bollinger Bands, volume, RSI, StochRSI and MACD, signal candle
+highlighted), the scanner needs the Slack app's **bot token**:
+
+1. In <https://api.slack.com/apps> open **ETF Scanner** → **OAuth & Permissions**.
+2. Under **Scopes → Bot Token Scopes** add `files:write` and `chat:write`.
+3. Click **Reinstall to Workspace** (top of the page) → **Allow**.
+4. Copy the **Bot User OAuth Token** (starts with `xoxb-`). Treat it like a password.
+5. In Slack, make sure the app is in `#etf-scanner` (and `#heartbeat`): in the
+   channel type `/invite @ETF Scanner`.
+
+The installer asks for it (typed hidden) and posts a test chart. Or save it in
+`.claude\skills\etf-signal-scanner\slack_bot_token.txt` (git-ignored), check it with
+`.venv\Scripts\python.exe scripts\scan.py --test-chart SPY:1h` in the skill folder,
+then press **Restart** in the dashboard. With the token, heartbeats also go to
+`#heartbeat` through the bot (no second webhook needed). If an upload ever fails
+the alert is posted as text instead.
 
 ## 1b. Webull market data (optional, recommended)
 
@@ -71,8 +89,8 @@ Keep the folder where it is afterwards: the scheduled task points at it.
    - If Python isn't installed it offers to install it; afterwards it asks you to
      open a new Administrator PowerShell and run the installer again.
    - Paste the webhook URL from step 1. A test message appears in `#etf-scanner`.
-   - Paste the #heartbeat webhook URL (or press Enter to skip). A test message
-     appears in `#heartbeat`.
+   - It then posts a heartbeat test through the same webhook. Check it landed in
+     `#heartbeat` (see *What gets posted to #heartbeat* if it went to `#etf-scanner`).
    - Enter your Webull App Key and App Secret (or press Enter to skip), then approve
      the login request in the Webull app.
    - Choose whether to stop the PC sleeping while plugged in (recommended: yes).
@@ -114,10 +132,20 @@ Double-click **ETF Scanner** on the Desktop to open the dashboard:
 - **Data**: where the last scan's candles came from (Webull or Yahoo Finance, and
   why Webull wasn't used), and until when the Webull login is valid. **Connect
   Webull** renews the login: approve the request that appears in the Webull app.
+- **⚙ Settings**: choose which timeframes (1h / 2h / 4h / daily) and directions
+  (bullish / bearish) post signal alerts, the daily long method and its
+  take-profit note, chart images, "signal ended" messages, the RSI rule (RSI 7
+  leads / both / either), the morning outlook and the heartbeat. Saved in
+  `state\settings.json`; the scanner picks them up at its next scan, no restart.
+  **Reset to config.yaml** drops your choices.
 - **Start scanner**: resumes a paused scanner, or starts the scheduled task if it
   isn't running. **Pause**: stops scanning and alerts until you press Start (it
   stays paused across reboots). **Scan now**: runs a full scan straight away, even
-  outside scan hours. **Open log**: opens `scanner.log`.
+  outside scan hours. **Restart**: stops the scanner cleanly and starts it again,
+  so it picks up new code or `config.yaml` changes (no PowerShell needed; Slack
+  gets "restarting" then "started"). Keep the dashboard open until it says it's
+  starting again; if you close it mid-restart the scanner comes back within 15
+  minutes on its own. **Open log**: opens `scanner.log`.
 
 Slack keeps working exactly as before: the background scanner does all the
 posting, whether or not the dashboard is open, and it also posts when it's paused
@@ -132,7 +160,7 @@ or resumed. Closing the dashboard doesn't stop the scanner.
 | See how often signals reached the 20 MA | **20 MA moves** in the dashboard, or `.venv\Scripts\python.exe scripts\scan.py --ma-moves` in the skill folder |
 | Read the log | `Get-Content .claude\skills\etf-signal-scanner\logs\scanner.log -Tail 40` |
 | Renew the Webull login | Press **Connect Webull** in the dashboard, approve in the Webull app (or `.venv\Scripts\python.exe scripts\scan.py --webull-login` in the skill folder) |
-| Change settings | Edit `.claude\skills\etf-signal-scanner\config.yaml`, then restart: `Stop-ScheduledTask "ETF Signal Scanner"; Start-ScheduledTask "ETF Signal Scanner"` (as admin) |
+| Change settings | Edit `.claude\skills\etf-signal-scanner\config.yaml`, then press **Restart** in the dashboard |
 | Update the code | `git pull` (or download the ZIP again), run `install.ps1` again |
 | Remove it | `powershell -ExecutionPolicy Bypass -File .\windows\uninstall.ps1` (as admin) |
 
@@ -140,13 +168,46 @@ or resumed. Closing the dashboard doesn't stop the scanner.
 
 - **ETF scanner started**: every time the program starts (boot, crash restart,
   reinstall). Several of these in a row means it's crashing; check the log.
-- **New SIGNAL** alerts, with the 1h / 2h / 4h / daily table.
+- **New SIGNAL** alerts, with the 1h / 2h / 4h / daily table, and a chart of the
+  timeframe that triggered if a bot token is saved (see 1a). By default only
+  **4h and daily, bullish** setups are posted: in a 2022-2026 back-test 1h/2h and
+  bearish setups did no better than a random candle. Change this in **Settings**.
+- **Daily long method** (your daily-MACD routine, back-tested on 30 ETFs):
+  - :seedling: **Daily long setup**: on a finished daily candle, the MACD is about
+    to cross up (or just did), RSI 7 crossed above RSI 14, StochRSI K crossed above
+    D, and RSI / StochRSI were oversold in the last 3 days.
+  - :white_check_mark: **Entry confirmed**: within 3 trading days, a finished 4h
+    candle with StochRSI K crossing above D while the 1h RSI 7 is above RSI 14
+    (no confirmation in time: the setup expires without a message).
+  - :large_yellow_circle: **Consider taking profit**: the daily StochRSI turns
+    down (K below D) after the daily was overbought.
+  - :checkered_flag: **Exit**: the daily MACD crosses back down, with the % since
+    entry and the peak; or :x: **setup failed** if the MACD never crossed up
+    within 5 days.
+  In the back-test, entering on the 4h confirmation won 45% of trades and averaged
+  +1.8% on the underlying (the move peaked at +6.6% on average) held until the
+  MACD turned back (83 trades, Dec 2023 - Nov 2026, no costs). Turn it or the
+  take-profit note off in **Settings**; details in `config.yaml` → `daily_method`.
 - **SIGNAL ended** alerts: when an ETF that was alerted loses its signal on a
   timeframe (gone for 2 scans in a row, about 30 minutes, so a live candle
   dipping out for one scan doesn't post). It says which conditions stopped being
   met, whether the signal is still on another timeframe, and shows the same table.
   If the signal comes back later it's posted as new again. Turn these off with
   `slack: lost_messages: false` in `config.yaml`, or change `lost_after_scans`.
+- **Morning market outlook** (weekdays, 08:00 ET): one message on the broad
+  market (SPY, QQQ, IWM, DIA). Pullback risk is how many of four warning signs
+  are on: 2+ indexes below their 10-month average, VIX stress (above VIX3M,
+  20%+ above its 20-day average, or 25+), credit tightening (HYG vs IEF), and the
+  weekly bearish on all four. :large_green_circle: LOW (0-1) / :large_yellow_circle:
+  ELEVATED (2) / :red_circle: HIGH (3-4, "potential substantial pullback"). In a
+  2013-2026 back-check a 10%+ SPY drop followed within 3 months on about 10-14%
+  of LOW days, 18% of ELEVATED and 28-32% of HIGH days (15% overall); the message
+  quotes these odds. Each index also shows its weekly state and, when it's there,
+  a monthly overbought reading (shown for context only: on its own it didn't
+  predict drops) or a :large_blue_circle: monthly bottom forming (WATCH / STRONG).
+  With the bot token it comes with a monthly chart. Run it any time with
+  `scan.py --outlook` (add `--post-slack` to post it); re-run the back-check with
+  `scripts\backtest_outlook.py`. Settings: `outlook:` in `config.yaml`.
 - **Stopped for the day**: after 20:00 ET, with the time scans resume.
 - **Isn't getting market data / data is back**: if half or more of the ETFs fail to download.
 - **Webull data unavailable / Webull data is back**: when the scanner has to fall
@@ -159,17 +220,22 @@ It can't post if the PC loses power or internet, or is switched off. If
 
 ## What gets posted to #heartbeat
 
-A one-line "ETF scanner alive" message every 30 minutes on the clock (:00 and
-:30), day and night, including when it's paused or outside scan hours. It shows
+A one-line "ETF scanner alive" message as soon as the scanner starts (right after
+its first check), then every 30 minutes on the clock (:00 and :30), day and night, including when it's paused or outside scan hours. It shows
 the last scan (time, ETFs, signals, errors, Webull or Yahoo data) and the next
 check: :green_heart: = running normally, :yellow_heart: = paused from the
 dashboard, :broken_heart: = the last check failed (with the error). **If
 `#heartbeat` misses a post, the scanner or the PC is down.** The dashboard's
 Slack line shows when the last heartbeat went out. Change the interval with
 `heartbeat: every_minutes` in `config.yaml`, or turn it off with
-`heartbeat: enabled: false`. The URL is saved in
-`.claude\skills\etf-signal-scanner\slack_heartbeat_webhook_url.txt` (git-ignored);
-to add or replace it, run the installer again.
+`heartbeat: enabled: false`.
+
+It uses the same webhook as the alerts and asks Slack for `#heartbeat`. A webhook
+made with a Slack app always posts to the channel it was created for, so if the
+heartbeat shows up in `#etf-scanner` instead: add a second webhook to the app for
+`#heartbeat` (**Incoming Webhooks → Add New Webhook to Workspace**) and save its URL
+in `.claude\skills\etf-signal-scanner\slack_heartbeat_webhook_url.txt`
+(git-ignored), then restart the scanner. That one is used for heartbeats from then on.
 
 ## Notes
 
