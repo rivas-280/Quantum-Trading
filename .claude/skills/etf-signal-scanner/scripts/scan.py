@@ -46,6 +46,7 @@ import yaml
 import ma_moves  # noqa: E402  (sibling module: 20 MA move tracking)
 import market_outlook  # noqa: E402  (morning monthly + weekly outlook)
 import daily_method  # noqa: E402  (daily long setup -> 4h-confirmed entry -> exit)
+import pattern_alerts  # noqa: E402  (pattern / setup / gap alerts flagged EDGE or NO EDGE)
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = SKILL_DIR / "config.yaml"
@@ -1076,6 +1077,7 @@ EDITABLE_SETTINGS = {
     "slack.alert_timeframes": list, "slack.alert_directions": list, "slack.charts": bool,
     "slack.lost_messages": bool, "daily_method.enabled": bool, "daily_method.take_profit_note": bool,
     "rules.rsi.require": str, "outlook.enabled": bool, "heartbeat.enabled": bool,
+    "pattern_alerts.enabled": bool, "pattern_alerts.no_edge": bool,
 }
 
 
@@ -1224,7 +1226,44 @@ def track_ma_moves(scan: dict, cfg: dict, frames: dict, now: dt.datetime) -> Non
                         "open": len(store["open"]), "summary": ma_moves.summarize(store["closed"])["all"]}
 
 
-def run_daily_method(scan: dict, cfg: dict, frames: dict, now: dt.datetime) -> list[dict]:
+def run_pattern_alerts(scan: dict, cfg: dict, frames: dict, now: dt.datetime) -> tuple[list[dict], dict, dict | None]:
+    """Pattern / setup / gap alerts on newly closed regular-hours candles (pattern_alerts.py).
+    Returns (notes, chart frames, the store -- recent breakouts for the daily method's warning)."""
+    if not pattern_alerts.settings(cfg)["enabled"]:
+        return [], {}, None
+    try:
+        store = pattern_alerts.load()
+        notes, chart_frames = pattern_alerts.run(store, cfg, scan, frames, now)
+        pattern_alerts.save(store)
+    except Exception as exc:              # never let it break a scan
+        print(f"{now.astimezone(ET):%Y-%m-%d %H:%M} pattern alerts failed: {type(exc).__name__}: {exc}",
+              file=sys.stderr, flush=True)
+        return [], {}, None
+    for n in notes:
+        print(f"{now.astimezone(ET):%Y-%m-%d %H:%M} pattern alert: {n['ticker'] or '-'} {n['kind']}"
+              f"{' (EDGE)' if n.get('edge') else ''}", file=sys.stderr, flush=True)
+    scan["pattern_alerts"] = {"edge": [n["ticker"] + " " + n["kind"] for n in notes if n.get("edge")],
+                              "no_edge": sum(n.get("lines", 0) for n in notes if n["kind"] == "no_edge"),
+                              "weekly": any(n["kind"] == "weekly" for n in notes)}
+    return notes, chart_frames, store
+
+
+def merge_pattern_notes(signals: dict | None, notes: list[dict], cfg: dict) -> dict | None:
+    """Add the pattern alerts to the Slack notification (after the signal alerts)."""
+    slack = cfg.get("slack") or {}
+    if not notes or not slack.get("enabled") or not slack.get("channel_id"):
+        return signals
+    out = dict(signals or {"channel_id": slack["channel_id"], "channel_name": slack.get("channel_name"),
+                           "count": 0, "messages": [], "charts": []})
+    out["messages"] = list(out.get("messages") or []) + [n["text"] for n in notes]
+    out["charts"] = list(out.get("charts") or [None] * (len(out["messages"]) - len(notes))) + [n.get("chart") for n in notes]
+    out["count"] = len(out["messages"])
+    out["pattern_count"] = len(notes)
+    return out
+
+
+def run_daily_method(scan: dict, cfg: dict, frames: dict, now: dt.datetime,
+                     patterns_store: dict | None = None) -> list[dict]:
     """Advance the daily long method (daily_method.py); returns its notes."""
     if not daily_method.settings(cfg)["enabled"]:
         return []
@@ -1234,7 +1273,7 @@ def run_daily_method(scan: dict, cfg: dict, frames: dict, now: dt.datetime) -> l
             for r in scan["results"]}
     try:
         store = daily_method.load()
-        notes = daily_method.update(store, frames, meta, cfg, now)
+        notes = daily_method.update(store, frames, meta, cfg, now, patterns_store=patterns_store)
         daily_method.save(store)
     except Exception as exc:              # never let it break a scan
         print(f"{now.astimezone(ET):%Y-%m-%d %H:%M} daily method failed: {type(exc).__name__}: {exc}",
@@ -1284,15 +1323,19 @@ def scan_once(cfg: dict, args) -> dict:
         track_ma_moves(scan, cfg, frames, now)
     msgs = update_status(now, cfg, scan) if track else []
     signals = build_notification(scan, cfg)
+    chart_frames = dict(frames)
     if not args.no_state:
-        notes = run_daily_method(scan, cfg, frames, now)
+        pat_notes, pat_frames, pat_store = run_pattern_alerts(scan, cfg, frames, now)
+        chart_frames.update(pat_frames)
+        notes = run_daily_method(scan, cfg, frames, now, pat_store)
         meta = {r["ticker"]: {"name": r.get("name", r["ticker"]),
                               "funds": ", ".join(f"{e['ticker']} ({abs(e['leverage']):g}x)" for e in r.get("trade_bull", [])
                                                  if e.get("leverage") is not None)} for r in scan["results"]}
+        signals = merge_pattern_notes(signals, pat_notes, cfg)
         signals = merge_method_notes(signals, notes, cfg, meta)
     scan["notify"] = combine_notify(cfg, msgs, signals)
     if getattr(args, "post_slack", False):
-        attach_charts(scan, cfg, frames)
+        attach_charts(scan, cfg, chart_frames)
     return scan
 
 
@@ -1311,7 +1354,16 @@ def attach_charts(scan: dict, cfg: dict, frames: dict) -> None:
     source = {"webull": "Webull", "yfinance": "Yahoo Finance"}.get(scan.get("source"), scan.get("source") or "")
     images = []
     for target in note["charts"]:
-        frame = frames.get((target["ticker"], target["timeframe"])) if target else None
+        # pattern alerts bring their own regular-hours frame, cut at the alert candle, and lines to draw
+        if not target:
+            key = None
+        elif target.get("frame_key"):
+            key = tuple(target["frame_key"])
+        else:
+            key = (target["ticker"], target["timeframe"])
+        frame = frames.get(key) if key else None
+        if frame is not None and target.get("upto") is not None:
+            frame = frame.iloc[:int(target["upto"]) + 1]
         if frame is None:
             images.append(None)
             continue
@@ -1319,7 +1371,9 @@ def attach_charts(scan: dict, cfg: dict, frames: dict) -> None:
             images.append(str(snapshot.render(frame, target["ticker"], target["timeframe"], cfg,
                                               direction=target["direction"], level=target["level"],
                                               name=target["name"], funds=target["funds"], source=source,
-                                              bars=bars)))
+                                              bars=bars, overlay=target.get("overlay"),
+                                              note=target.get("note", "signal candle"),
+                                              headline=target.get("headline"))))
         except Exception as exc:               # a chart must never cost an alert
             print(f"Chart for {target['ticker']} {target['timeframe']} failed: {type(exc).__name__}: {exc}",
                   file=sys.stderr, flush=True)

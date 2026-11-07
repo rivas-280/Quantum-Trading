@@ -119,10 +119,34 @@ def _fmt(v, nd=2) -> str:
 DISCLAIMER = "_Daily long method (back-tested, screening only), not financial advice._"
 
 
+def pattern_warning(patterns_store: dict | None, ticker: str, before, entry: bool) -> list[str]:
+    """A flagged line when a bullish daily / 4h breakout came in the week before: in the back-test
+    (backtest_patterns.py Part 2) those method trades did worse in every variant tested."""
+    if not patterns_store:
+        return []
+    import edges
+    import pattern_alerts
+    rec = pattern_alerts.recent_bullish(patterns_store, ticker, pd.Timestamp(before).to_pydatetime())
+    if not rec:
+        return []
+    names = ", ".join(f"{r['tf']} {pattern_alerts.PATTERN_NAMES.get((r['kind'], 'bull'), r['kind'])} "
+                      f"{pd.Timestamp(r['known']):%a %b %d}" for r in rec[-3:])
+    m = edges.get("method", "bullish pattern before entry") or {}
+    v = (m.get("variants") or {}).get("full|4h-conf|macd-back")
+    stat = (f" — this method (4h-confirmed, MACD exit): {v['with']} trades, {v['with_win']:.0%} won, "
+            f"{v['with_avg']:+.2f}% avg, vs {v['without']} trades, {v['without_win']:.0%}, {v['without_avg']:+.2f}% without; "
+            f"worse in {m['worse_in']} of {m['of']} variants") if v else ""
+    flag = "Back-test warning (EDGE)" if m.get("verdict") == "worse" else "Back-test note (NO EDGE)"
+    return [f":warning: **{flag}:** a bullish breakout came in the week before {'this entry' if entry else 'this setup'} "
+            f"({names}). Method trades after one did worse{stat}."]
+
+
 # ---------------------------------------------------------------- one scan
-def update(store: dict, frames: dict, meta: dict, cfg: dict, now: dt.datetime) -> list[dict]:
+def update(store: dict, frames: dict, meta: dict, cfg: dict, now: dt.datetime,
+           patterns_store: dict | None = None) -> list[dict]:
     """Advance every ETF's state with this scan's candles. Returns notes:
-    [{"ticker", "kind", "text", "chart": {timeframe, level} | None}]."""
+    [{"ticker", "kind", "text", "chart": {timeframe, level} | None}].
+    patterns_store: pattern_alerts' state (recent breakouts), for the bullish-breakout warning."""
     import scan
     o = settings(cfg)
     session_close = scan.session_hours(cfg["data"])[1]
@@ -159,6 +183,7 @@ def update(store: dict, frames: dict, meta: dict, cfg: dict, now: dt.datetime) -
                                   f"Next: wait for the 4h to confirm (StochRSI K crossing above D, with 1h RSI 7 above 14) "
                                   f"within {o['confirm_days']} trading days.",
                                   *( [f"Leveraged: **{funds}**"] if funds else []),
+                                  *pattern_warning(patterns_store, t, now, entry=False),
                                   "_Back-test: entered on the 4h confirmation, 45% of trades won, avg +1.8% on the "
                                   "underlying (peak +6.6%) held until the daily MACD turned back._",
                                   DISCLAIMER])})
@@ -199,6 +224,7 @@ def update(store: dict, frames: dict, meta: dict, cfg: dict, now: dt.datetime) -
                                   f"Plan: hold until the daily MACD crosses back down. If the daily MACD hasn't crossed "
                                   f"up within {o['fail_days']} days, the setup failed.",
                                   *( [f"Leveraged: **{funds}**"] if funds else []),
+                                  *pattern_warning(patterns_store, t, when, entry=True),
                                   DISCLAIMER])})
             elif days_since >= o["confirm_days"]:
                 store["history"].append({**st, "ticker": t, "result": "expired (no 4h confirmation)",

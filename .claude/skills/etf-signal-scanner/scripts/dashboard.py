@@ -180,6 +180,7 @@ SETTING_DEFAULTS = {
     "slack.alert_timeframes": ["4h", "1d"], "slack.alert_directions": ["bull"], "slack.charts": True,
     "slack.lost_messages": True, "daily_method.enabled": True, "daily_method.take_profit_note": True,
     "rules.rsi.require": "lead", "outlook.enabled": True, "heartbeat.enabled": True,
+    "pattern_alerts.enabled": True, "pattern_alerts.no_edge": True,
 }
 
 
@@ -283,6 +284,11 @@ class SettingsWindow(tk.Toplevel):
         check("daily_method.enabled", "Post daily long setups, confirmed entries and exits")
         check("daily_method.take_profit_note", "Also post \"consider taking profit\" when the daily turns down "
                                                "from overbought")
+
+        head("Chart patterns", "Breakouts, setups and gaps on closed 4h / daily candles, each flagged EDGE or NO EDGE "
+                               "by the back-tests.")
+        check("pattern_alerts.enabled", "Post pattern, setup and gap alerts (EDGE ones with a chart)")
+        check("pattern_alerts.no_edge", "Also list the ones without an edge (one message per scan)")
 
         head("RSI rule for oversold / overbought")
         self.rsi = tk.StringVar(value=v["rules.rsi.require"])

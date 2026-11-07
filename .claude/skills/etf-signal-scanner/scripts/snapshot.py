@@ -26,6 +26,7 @@ BB_BAND, BB_MID = "#5b9cf6", "#f6c85f"
 RSI_COLORS = ["#f6c85f", "#c77dff", "#5b9cf6"]
 K_COLOR, D_COLOR = "#5b9cf6", "#ff9800"
 HIGHLIGHT = "#f0b429"
+LINE, TARGET = "#4c8dff", "#b083f0"            # pattern lines, targets (pattern alerts)
 _BOX = {"facecolor": PANEL, "edgecolor": "none", "alpha": 0.85, "pad": 2}
 
 
@@ -48,9 +49,12 @@ def _labels(index, tf: str) -> list[str]:
 
 
 def render(df, ticker: str, tf: str, cfg: dict, *, direction: str, level: str, name: str = "",
-           funds: str = "", source: str = "", path: Path | None = None, bars: int = 90) -> Path:
+           funds: str = "", source: str = "", path: Path | None = None, bars: int = 90,
+           overlay: dict | None = None, note: str = "signal candle", headline: str | None = None) -> Path:
     """Draw the last `bars` candles of `df` (an indicator frame from
-    scan.compute_indicators) and save a PNG; returns its path."""
+    scan.compute_indicators) and save a PNG; returns its path.
+    overlay (pattern alerts): {"lines": [[i0, y0, i1, y1], ...] in candle indexes of df,
+    "hlines": [[price, "target" | "stop", label], ...], "zones": [[low, high, label], ...]}."""
     from matplotlib.figure import Figure               # no pyplot: no GUI backend, safe in the background
     from matplotlib.backends.backend_agg import FigureCanvasAgg
 
@@ -98,6 +102,29 @@ def render(df, ticker: str, tf: str, cfg: dict, *, direction: str, level: str, n
     ax.fill_between(x, d["bb_lower"].astype(float).tolist(), d["bb_upper"].astype(float).tolist(),
                     color=BB_BAND, alpha=0.06, zorder=1)
     lo_, hi_ = min(l), max(h)
+    if overlay:
+        off = len(df) - n                              # df candle j is drawn at x = j - off
+        near = lambda y: 0.75 * c[-1] <= y <= 1.25 * c[-1]
+        for x0, y0, x1, y1 in overlay.get("lines") or []:
+            a0, a1 = x0 - off, x1 - off
+            if a1 < 0 or a1 == a0 and a0 < 0:
+                continue
+            if a0 < 0:                                 # starts before the chart: clip at its left edge
+                y0, a0 = y0 + (y1 - y0) * (0 - a0) / (a1 - a0), 0
+            ax.plot([a0, a1], [y0, y1], color=LINE, linewidth=1.8, zorder=5)
+            lo_, hi_ = min(lo_, y0, y1), max(hi_, y0, y1)
+        for y, kind, label in overlay.get("hlines") or []:
+            color = DOWN if kind == "stop" else TARGET
+            ax.axhline(y, color=color, linestyle=":", linewidth=1.3, zorder=4)
+            ax.text(1, y, f" {label}", color=color, fontsize=8, va="bottom", zorder=6, bbox=_BOX)
+            if near(y):
+                lo_, hi_ = min(lo_, y), max(hi_, y)
+        for y0, y1, label in overlay.get("zones") or []:
+            ax.axhspan(y0, y1, color=HIGHLIGHT, alpha=0.16, zorder=1)
+            ax.text(1, y1, f" {label} {_fmt(y0)}-{_fmt(y1)}", color=HIGHLIGHT, fontsize=8, va="bottom", zorder=6,
+                    bbox=_BOX)
+            if near(y0) and near(y1):
+                lo_, hi_ = min(lo_, y0), max(hi_, y1)
     pad = (hi_ - lo_) * 0.06 or 1
     ax.set_ylim(lo_ - pad * 2.2, hi_ + pad)
     mark_y = l[-1] - pad if bull else h[-1] + pad
@@ -158,14 +185,14 @@ def render(df, ticker: str, tf: str, cfg: dict, *, direction: str, level: str, n
     word = "BULLISH" if bull else "BEARISH"
     fig.text(0.06, 0.965, f"{ticker}  {tf}" + (f"   {name}" if name else ""), color=TEXT, fontsize=16,
              fontweight="bold", va="center")
-    fig.text(0.06, 0.928, f"{word} {level}  ·  ${_fmt(last['close'])}", color=UP if bull else DOWN,
+    fig.text(0.06, 0.928, f"{headline or word + ' ' + level}  ·  ${_fmt(last['close'])}", color=UP if bull else DOWN,
              fontsize=12, fontweight="bold", va="center")
     if funds:
         fig.text(0.92, 0.928, ("Leveraged: " if bull else "Inverse leveraged: ") + funds, color=TEXT,
                  fontsize=10, va="center", ha="right")
     when = d.index[-1].strftime({"1mo": "%b %Y", "1wk": "week of %b %d", "1d": "%a %b %d",
                                  "1D": "%a %b %d"}.get(tf, "%a %b %d %H:%M"))
-    fig.text(0.06, 0.02, f"Highlighted = signal candle ({when}{'' if tf in ('1mo', '1wk') else ' ET'})" + (f"  ·  data: {source}" if source else "")
+    fig.text(0.06, 0.02, f"Highlighted = {note} ({when}{'' if tf in ('1mo', '1wk') else ' ET'})" + (f"  ·  data: {source}" if source else "")
              + "  ·  Screening alert from the ETF signal scanner, not financial advice.",
              color=MUTED, fontsize=8)
 

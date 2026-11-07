@@ -203,6 +203,37 @@ outlook:
   credit: [HYG, IEF]
   chart: true                        # attach a monthly chart when risk isn't LOW (needs the bot token)
 
+# ---------------------------------------------------------------- pattern alerts
+# Every chart pattern, setup and gap the pattern work built, posted when a
+# regular-hours candle closes (scripts/pattern_alerts.py), each flagged by the
+# back-tests (scripts/edges.py -> backtest_edges.json, rebuilt by every back-test):
+#   EDGE     its own message, with a chart of the pattern (bot token). In the
+#            2022-2026 back-test on the 30 ETFs: 4h falling wedge and falling
+#            channel breakouts, gaps down > 2% filling, the 2h inverse H&S
+#            breakout (2h is off below); weekly: "broke below a rising wedge",
+#            "below a rising channel" (both up after), "bottom quarter of a
+#            falling channel" (down after); and weekly RSI 14 < 30 making the
+#            gap below less likely to be reached
+#   NO EDGE  grouped by type in a single "no edge" message per scan
+# patterns: ranges, flags, pennants, triangles, wedges, double bottoms / tops,
+# channels; setups: higher-low / lower-high retests, head & shoulders legs;
+# gaps: new daily gaps, plus the nearest unfilled gap as a target in each alert
+# and the weekly-RSI note on bearish ones; weekly: a Friday-close digest of each
+# ETF's weekly channel / wedge position. The daily long method also warns when a
+# bullish breakout came in the week before its setup / entry (those trades did
+# worse in every variant tested).
+pattern_alerts:
+  enabled: true
+  timeframes: [4h, 1d]               # 1h / 2h work too: nothing there had an edge except the
+                                     # 2h inverse H&S breakout, and they'd add ~20 lines a day
+  directions: [bull, bear]           # bearish ones had no edge in the mostly rising 2022-2026 market
+  no_edge: true                      # false = post only the EDGE ones
+  setups: true
+  gaps: true
+  weekly: true
+  charts: true
+  max_late_candles: 2                # after a gap in scanning, catch up at most this many candles
+
 # ---------------------------------------------------------------- 20 MA moves
 # After each new SIGNAL, follow the move back toward the 20-period MA (the
 # Bollinger middle band) on the timeframe that triggered: how much of the way

@@ -66,6 +66,11 @@ thresholds, lengths, timeframes, the loop interval and the ticker universe
    - If `ma_moves.closed` is non-empty: one line each for moves back to the 20 MA
      that finished (reached it after N candles, or missed with the best % of the way),
      plus `ma_moves.summary` (hits of signals). `scan.py --ma-moves` prints the full report.
+   - If `pattern_alerts` is present: one line for each entry in `pattern_alerts.edge`
+     (chart-pattern / setup / gap alerts the back-tests flag EDGE), then the count of
+     `no_edge` ones (listed in one Slack message) and whether the weekly channel / wedge
+     digest went out. These come from pattern_alerts.py on regular-hours 4h / daily
+     candles that just closed; the flags come from backtest_edges.json (edges.py).
    - If there are no alerts: one line, e.g. "No setups on 30 ETFs (1h/2h/4h/D)."
    - Mention `errors` briefly (ticker, timeframe, reason) if present; do not retry them.
    Keep looping reports short: a few lines unless something new fired.
@@ -80,6 +85,9 @@ thresholds, lengths, timeframes, the loop interval and the ticker universe
    `lost` (`notify.lost_count` of them, last), plus one-off status messages (stopped for the
    day, market data failing, data back; `notify.status_count` of them, first). If a send fails, say so in one line and carry
    on; do not retry or post elsewhere.
+   `notify.pattern_count` of the messages (before the method ones) are pattern alerts:
+   one per EDGE alert, one "no edge" summary, and on the first scan after Friday's close
+   the weekly channels and wedges digest (`pattern_alerts` in config.yaml).
    `notify.method_count` of the messages (last) come from the daily long method
    (setup / entry confirmed / take profit / exit, `daily_method` in the output);
    `slack.alert_timeframes` / `alert_directions` limit which signal alerts are in
