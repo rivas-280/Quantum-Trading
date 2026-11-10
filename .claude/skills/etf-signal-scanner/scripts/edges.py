@@ -302,6 +302,50 @@ def _weekly(out: dict) -> None:
                                "verdict": tighten(rate_week(len(g), fwd, all_, hv), z, 1.0 if fwd >= all_ else -1.0, ev_n)}
 
 
+def _signals(out: dict) -> None:
+    """The scanner's own WATCH / SIGNAL alerts (backtest_signals.py): the move 5 candles later vs any
+    candle on that timeframe, by RSI rule (lead / all), timeframe, direction and level."""
+    d = LOGS / "backtest_signals"
+    if not (d / "signal_events.csv").exists():
+        out["missing"].append("signals (run backtest_signals.py)")
+        return
+    ev, base = pd.read_csv(d / "signal_events.csv"), pd.read_csv(d / "baseline.csv")
+    for (mode, tf, dr, level), g in ev.groupby(["mode", "tf", "direction", "level"]):
+        b = base[(base.tf == tf) & (base.direction == dr)]
+        b5 = float(np.average(b.ret5, weights=b.candles)) if len(b) and b.candles.sum() else np.nan
+        g = g.dropna(subset=["ret5"])
+        hv = _halves(g)
+        halves = None if hv is None or not all(len(x) for x in hv) else tuple(float(x.ret5.mean()) - b5 for x in hv)
+        ret5 = float(g.ret5.mean()) if len(g) else np.nan
+        z, ev_n = zscore(g.ret5 - b5, g.time, CLUSTERS["patterns"].get(tf, "W")) if len(g) else (None, 0)
+        out["signals"][f"{mode}|{tf}|{dr}|{level}"] = {
+            "n": int(len(g)), "ret5": _r(ret5), "base5": _r(b5), "win5": _r((g.ret5 > 0).mean()) if len(g) else None,
+            "z": _r(z, 2), "events": ev_n, "verdict": tighten(rate_move(len(g), ret5, b5, halves), z, events=ev_n)}
+
+
+def _method_overall(out: dict) -> None:
+    """The daily long method itself (the variant the scanner runs: full bias, 4h-confirmed entry, held
+    until the daily MACD turns back) vs simply holding the ETF for the same number of days."""
+    tr_f, base_f = LOGS / "backtest_exits" / "trades.csv", LOGS / "backtest_signals" / "baseline.csv"
+    if not (tr_f.exists() and base_f.exists()):
+        return
+    tr, base = pd.read_csv(tr_f), pd.read_csv(base_f)
+    g = tr[(tr.side == "long") & (tr.bias == "full") & (tr.entry == "4h-conf") & (tr.exit == "macd-back")]
+    b = base[(base.tf == "1d") & (base.direction == "bull")]
+    if len(g) < 5 or not len(b):
+        return
+    drift = float(np.average(b.ret10, weights=b.candles)) / 10          # % per trading day, any day
+    hold = g.days * 5 / 7                                               # calendar -> trading days
+    excess = g.ret - hold * drift
+    z, ev_n = zscore(excess, g.entry_time, "M")
+    clear = z is not None and ev_n >= MIN_EVENTS and z >= Z_EDGE
+    out["method"]["overall"] = {
+        "n": int(len(g)), "avg": _r(g.ret.mean()), "win": _r((g.ret > 0).mean()), "days": _r(g.days.mean(), 1),
+        "hold_avg": _r((hold * drift).mean()), "excess": _r(excess.mean()), "z": _r(z, 2), "events": ev_n,
+        "verdict": "few" if len(g) < MIN_N else "edge" if clear and excess.mean() > 0 else
+                   "weak" if excess.mean() > 0 and g.ret.mean() > 0 else "none"}
+
+
 def _method(out: dict) -> None:
     ev_f, tr_f = LOGS / "backtest_patterns" / "pattern_events.csv", LOGS / "backtest_exits" / "trades.csv"
     if not (ev_f.exists() and tr_f.exists()):
@@ -338,8 +382,8 @@ def _method(out: dict) -> None:
 def build(path: Path | None = None) -> dict:
     out = {"built": dt.datetime.now().astimezone().isoformat(timespec="seconds"), "rules": "see the docstring of scripts/edges.py",
            "patterns": {}, "setups": {}, "gaps": {}, "gap_targets": {}, "weekly_rsi_gap": {}, "weekly": {},
-           "method": {}, "missing": []}
-    for part in (_patterns, _setups, _gaps, _weekly, _method):
+           "signals": {}, "method": {}, "missing": []}
+    for part in (_patterns, _setups, _gaps, _weekly, _signals, _method, _method_overall):
         try:
             part(out)
         except Exception as exc:                       # one broken file mustn't lose the rest
@@ -399,6 +443,13 @@ def main(argv=None) -> int:
         print(f"{sec}: {len(rows)} groups, EDGE: {', '.join(edge) or 'none'}"
               + (f"; WEAK: {', '.join(weak)}" if weak else "")
               + (f"; worse than average: {', '.join(worse)}" if worse else ""))
+    sig = t.get("signals") or {}
+    print(f"signals: {len(sig)} groups, EDGE: {', '.join(k for k, v in sig.items() if v['verdict'] == 'edge') or 'none'}"
+          f"; WEAK: {', '.join(k for k, v in sig.items() if v['verdict'] == 'weak') or 'none'}")
+    o = t["method"].get("overall")
+    if o:
+        print(f"method overall: {o['verdict']} ({o['n']} trades, {o['avg']:+.2f}% avg vs {o['hold_avg']:+.2f}% just holding, "
+              f"z {o['z']} over {o['events']} events)")
     m = t["method"].get("bullish pattern before entry")
     if m:
         print(f"method: bullish pattern before entry -> {m['verdict']} (worse in {m['worse_in']} of {m['of']} variants)")

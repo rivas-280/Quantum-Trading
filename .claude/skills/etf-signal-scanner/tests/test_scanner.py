@@ -175,3 +175,37 @@ def test_a_forming_candle_is_dropped():
     df = candles([100, 101, 102], start="2026-11-06 09:30")
     done = pa._finished(df, "1h", at(6, 11, 45))                                   # the 11:30 candle is still forming
     assert len(done) == 2 and done.index[-1].strftime("%H:%M") == "10:30"
+
+
+# ---------------------------------------------------------------- alert feed and dashboard tables
+def test_feed_entries_are_classified():
+    cases = [(":white_check_mark: **EDGE · 1d gap down 2.4%: XLE** (Energy) · $61.80", "EDGE", "XLE"),
+             (":large_yellow_circle: **WEAK EDGE · 4h falling channel breakout: GDX** (Gold Miners)", "WEAK EDGE", "GDX"),
+             (":large_yellow_circle: **WEAK EDGE · weekly · EWZ closed below a rising channel** · Friday", "WEAK EDGE", "EWZ"),
+             (":white_circle: **No edge in the back-test: 29 pattern / setup / gap alerts** · 1h", "No-edge list", ""),
+             (":chart_with_upwards_trend: **New BULLISH SIGNAL: SOXX** (Semiconductors)", "Signal", "SOXX"),
+             (":heavy_multiplication_x: **Bullish SIGNAL ended: SOXX** (Semiconductors)", "Signal ended", "SOXX"),
+             (":calendar: **Weekly channels and wedges · where each ETF closed on Fri Nov 06**", "Weekly", ""),
+             ("**ETF scanner started** on PC", "Status", "")]
+    for text, kind, ticker in cases:
+        e = scan.feed_entry(text + "\nsecond line")
+        assert (e["kind"], e["ticker"]) == (kind, ticker), text
+        assert "**" not in e["headline"] and "\n" not in e["headline"]
+
+
+def test_signal_alerts_carry_a_backtest_line():
+    if not edges.get("signals", "lead|1d|bull|WATCH"):
+        pytest.skip("no signals in backtest_edges.json")
+    cfg = {"rules": {"rsi": {"require": "lead"}}}
+    lines = scan.signal_backtest_lines({"direction": "bull", "triggers": {"1d": "WATCH"}}, cfg, ["1h", "4h", "1d"])
+    assert len(lines) == 1 and lines[0].startswith("Back-test · 1d bullish WATCH:")
+
+
+def test_scorecard_lists_every_rule_once():
+    import dashboard
+    rows, _ = dashboard.scorecard_rows()
+    if not rows:
+        pytest.skip("no backtest_edges.json")
+    assert all(r["verdict"] in dashboard.VERDICTS for r in rows)
+    assert rows[0]["verdict"] == min((r["verdict"] for r in rows), key=dashboard.VERDICT_ORDER.get)   # best first
+    assert len({(r["area"], r["rule"], r["tf"]) for r in rows}) == len(rows)

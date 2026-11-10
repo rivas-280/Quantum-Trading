@@ -922,8 +922,31 @@ def alert_message(a: dict, cfg: dict, timeframes: list[str]) -> str:
     kind = "Leveraged" if bull else "Inverse leveraged"
     funds = ", ".join(describe_etf(e) for e in a["trade"]) or "none mapped"
     rows = _tf_table(a["timeframes"], a["direction"], timeframes, set(a["triggers"]), rsi_lens)
-    return "\n".join([head, f"{kind}: **{funds}**", "", *rows, "",
+    return "\n".join([head, f"{kind}: **{funds}**", "", *rows, "", *signal_backtest_lines(a, cfg, timeframes),
                       "_Screening alert from the ETF signal scanner, not financial advice._"])
+
+
+def signal_backtest_lines(a: dict, cfg: dict, timeframes: list[str]) -> list[str]:
+    """What the back-test says about this kind of alert, per triggering timeframe (edges.py, from
+    backtest_signals.py: closed regular-hours candles), so the alert carries its own track record."""
+    import edges
+    mode = (cfg.get("rules") or {}).get("rsi", {}).get("require", "all")
+    side = "bullish" if a["direction"] == "bull" else "bearish"
+    sg = 1 if a["direction"] == "bull" else -1
+    lines = []
+    for tf in timeframes:
+        level = a["triggers"].get(tf)
+        s = edges.get("signals", f"{mode}|{tf}|{a['direction']}|{level}") if level else None
+        if not s:
+            continue
+        tag = pattern_alerts.verdict_tag(s["verdict"])[1]
+        if s["verdict"] == "few":
+            lines.append(f"Back-test · {tf} {side} {level}: {tag.replace('in the back-test ', '')} — only {s['n']} in the test")
+        else:
+            lines.append(f"Back-test · {tf} {side} {level}: {tag} — {s['n']} alerts: price {sg * s['ret5']:+.2f}% 5 candles "
+                         f"later vs {sg * s['base5']:+.2f}% for an average candle, {s['win5']:.0%} went its way"
+                         f"{pattern_alerts.strength(s)}")
+    return lines
 
 
 def _tf_table(summaries: dict, direction: str, timeframes: list[str], marked: set, rsi_lens: list[int]) -> list[str]:
@@ -1107,7 +1130,7 @@ EDITABLE_SETTINGS = {
     "slack.alert_timeframes": list, "slack.alert_directions": list, "slack.charts": bool,
     "slack.lost_messages": bool, "daily_method.enabled": bool, "daily_method.take_profit_note": bool,
     "rules.rsi.require": str, "outlook.enabled": bool, "heartbeat.enabled": bool,
-    "pattern_alerts.enabled": bool, "pattern_alerts.no_edge": bool,
+    "pattern_alerts.enabled": bool, "pattern_alerts.no_edge": bool, "pattern_alerts.no_edge_1h_at_close": bool,
 }
 
 
@@ -1573,6 +1596,46 @@ def post_to_slack(messages: list[str], url: str, channel: str | None = None) -> 
     return errors
 
 
+FEED_FILE = SKILL_DIR / "state" / "alert_feed.jsonl"     # every message sent to Slack, for the dashboard's Alert feed
+FEED_KEEP = 600
+_FEED_KINDS = (                                           # (lower-case text in the first line, kind)
+    ("**weak edge ·", "WEAK EDGE"), ("**edge ·", "EDGE"), ("**no edge in the back-test", "No-edge list"),
+    ("**weekly channels and wedges", "Weekly"), ("ended:", "Signal ended"), ("ish signal:", "Signal"),
+    ("ish watch:", "Watch"), ("daily long", "Daily method"), ("entry confirmed", "Daily method"),
+    ("taking profit", "Daily method"), ("setup failed", "Daily method"), ("exit", "Daily method"),
+    ("market outlook", "Outlook"),
+)
+
+
+def feed_entry(text: str, image: str | None = None, posted: bool = True, when: dt.datetime | None = None) -> dict:
+    """One Alert-feed row for a Slack message: kind, ticker and a plain-text headline."""
+    import re
+    head = text.strip().split("\n", 1)[0]
+    kind = next((k for needle, k in _FEED_KINDS if needle in head.lower()), "Status")
+    plain = re.sub(r":[a-z0-9_+-]+:", "", head).replace("**", "").strip(" _")
+    m = None
+    if kind not in ("Status", "No-edge list", "Weekly", "Outlook"):
+        m = ((re.match(r"([A-Z]{2,5})(?=[: ])", plain) if kind == "Daily method" else None)
+             or re.search(r"(?:: |weekly · )([A-Z]{2,5})(?![A-Za-z])", plain))
+    return {"at": (when or dt.datetime.now(tz=ET)).isoformat(timespec="seconds"), "kind": kind,
+            "ticker": m.group(1) if m else "", "headline": plain, "text": text, "image": image, "posted": bool(posted)}
+
+
+def record_feed(entries: list[dict]) -> None:
+    """Append to state/alert_feed.jsonl (trimmed to the last FEED_KEEP); never fails a scan."""
+    if not entries:
+        return
+    try:
+        FEED_FILE.parent.mkdir(parents=True, exist_ok=True)
+        old = FEED_FILE.read_text(encoding="utf-8").splitlines() if FEED_FILE.exists() else []
+        lines = (old + [json.dumps(e) for e in entries])[-FEED_KEEP:]
+        tmp = FEED_FILE.with_name(f"{FEED_FILE.name}.{os.getpid()}.tmp")
+        tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(tmp, FEED_FILE)
+    except OSError as exc:
+        print(f"Couldn't update {FEED_FILE.name}: {exc}", file=sys.stderr, flush=True)
+
+
 def deliver(scan: dict, args) -> None:
     if not getattr(args, "post_slack", False):
         return
@@ -1586,22 +1649,26 @@ def deliver(scan: dict, args) -> None:
         print("--post-slack: no webhook URL (set SLACK_WEBHOOK_URL or create "
               f"{WEBHOOK_FILE.name}); {len(msgs)} message(s) not sent", file=sys.stderr, flush=True)
         return
-    posted, errors = 0, []
+    posted, errors, feed = 0, [], []
     for msg, image in zip(msgs, images):
         if image and token:
             try:
                 upload_image(token, note["channel_id"], image, to_slack_mrkdwn(msg), Path(image).stem)
                 posted += 1
+                feed.append(feed_entry(msg, image))
                 continue
             except Exception as exc:             # fall back to the text alert
                 print(f"Chart upload failed ({exc}); posting the alert as text.", file=sys.stderr, flush=True)
         if not url:
             errors.append(f"no webhook URL (set SLACK_WEBHOOK_URL or create {WEBHOOK_FILE.name})")
+            feed.append(feed_entry(msg, image, posted=False))
             continue
         errs = post_to_slack([msg], url)
         errors += errs
         posted += 0 if errs else 1
+        feed.append(feed_entry(msg, image, posted=not errs))
     scan["posted"] = posted
+    record_feed(feed)
     for e in errors:
         print(f"Slack post failed: {e}", file=sys.stderr, flush=True)
 
@@ -1795,7 +1862,32 @@ class LoopStatus:
         self.saved = time.monotonic()
 
 
+def single_instance():
+    """Hold state/scanner.lock for as long as this --loop process lives. Returns the open file, or
+    None when another scanner already has it (two at once would post every alert twice)."""
+    path = SKILL_DIR / "state" / "scanner.lock"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    f = open(path, "a+")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        f.close()
+        return None
+    return f
+
+
 def run_loop(cfg: dict, args) -> int:
+    lock = single_instance()                # kept open (and so locked) until this function returns
+    if lock is None:
+        print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} Another scanner is already running; not starting a second one.",
+              file=sys.stderr, flush=True)
+        return 0
     interval = int(args.interval or cfg.get("interval_minutes", 15))
     align = bool(cfg.get("align_to_bar_close", True))
     delay = int(cfg.get("post_close_delay_seconds", 20))
@@ -1847,6 +1939,7 @@ def run_loop(cfg: dict, args) -> int:
             print(f"{now:%Y-%m-%d %H:%M} Morning outlook failed: {type(exc).__name__}: {exc}", file=sys.stderr, flush=True)
             return
         if out["posted"]:
+            record_feed([feed_entry(out["text"], when=now)])
             outlook_state.update(last_posted=now.date().isoformat(), risk=out["verdict"]["risk"],
                                  bottom=out["verdict"]["bottom"], at=now.isoformat(timespec="seconds"))
             write_json_atomic(OUTLOOK_FILE, outlook_state)

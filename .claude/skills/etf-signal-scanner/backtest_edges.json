@@ -1,5 +1,5 @@
 {
- "built": "2026-11-09T19:46:12-05:00",
+ "built": "2026-11-09T19:56:51-05:00",
  "rules": "see the docstring of scripts/edges.py",
  "patterns": {
   "1d|double_bottom|bull": {
@@ -1660,6 +1660,296 @@
    "verdict": "none"
   }
  },
+ "signals": {
+  "all|1d|bear|SIGNAL": {
+   "n": 8,
+   "ret5": -0.595,
+   "base5": -0.273,
+   "win5": 0.5,
+   "z": -0.36,
+   "events": 8,
+   "verdict": "few"
+  },
+  "all|1d|bear|WATCH": {
+   "n": 461,
+   "ret5": 0.111,
+   "base5": -0.273,
+   "win5": 0.495,
+   "z": 1.47,
+   "events": 159,
+   "verdict": "none"
+  },
+  "all|1d|bull|SIGNAL": {
+   "n": 1,
+   "ret5": 3.581,
+   "base5": 0.273,
+   "win5": 1.0,
+   "z": null,
+   "events": 1,
+   "verdict": "few"
+  },
+  "all|1d|bull|WATCH": {
+   "n": 223,
+   "ret5": 0.986,
+   "base5": 0.273,
+   "win5": 0.623,
+   "z": 1.33,
+   "events": 73,
+   "verdict": "weak"
+  },
+  "all|1h|bear|SIGNAL": {
+   "n": 27,
+   "ret5": -0.1,
+   "base5": -0.045,
+   "win5": 0.37,
+   "z": -0.47,
+   "events": 27,
+   "verdict": "few"
+  },
+  "all|1h|bear|WATCH": {
+   "n": 3110,
+   "ret5": -0.001,
+   "base5": -0.045,
+   "win5": 0.478,
+   "z": 1.25,
+   "events": 591,
+   "verdict": "none"
+  },
+  "all|1h|bull|SIGNAL": {
+   "n": 13,
+   "ret5": -0.583,
+   "base5": 0.045,
+   "win5": 0.385,
+   "z": -1.55,
+   "events": 11,
+   "verdict": "few"
+  },
+  "all|1h|bull|WATCH": {
+   "n": 2334,
+   "ret5": 0.114,
+   "base5": 0.045,
+   "win5": 0.535,
+   "z": 1.35,
+   "events": 513,
+   "verdict": "none"
+  },
+  "all|2h|bear|SIGNAL": {
+   "n": 28,
+   "ret5": -0.732,
+   "base5": -0.082,
+   "win5": 0.357,
+   "z": -1.48,
+   "events": 24,
+   "verdict": "few"
+  },
+  "all|2h|bear|WATCH": {
+   "n": 1875,
+   "ret5": -0.047,
+   "base5": -0.082,
+   "win5": 0.485,
+   "z": 0.58,
+   "events": 526,
+   "verdict": "none"
+  },
+  "all|2h|bull|SIGNAL": {
+   "n": 10,
+   "ret5": -1.033,
+   "base5": 0.082,
+   "win5": 0.1,
+   "z": -3.55,
+   "events": 9,
+   "verdict": "few"
+  },
+  "all|2h|bull|WATCH": {
+   "n": 1289,
+   "ret5": 0.055,
+   "base5": 0.082,
+   "win5": 0.535,
+   "z": -0.2,
+   "events": 412,
+   "verdict": "none"
+  },
+  "all|4h|bear|SIGNAL": {
+   "n": 12,
+   "ret5": 0.051,
+   "base5": -0.171,
+   "win5": 0.333,
+   "z": 0.3,
+   "events": 10,
+   "verdict": "few"
+  },
+  "all|4h|bear|WATCH": {
+   "n": 845,
+   "ret5": 0.011,
+   "base5": -0.171,
+   "win5": 0.48,
+   "z": 1.42,
+   "events": 131,
+   "verdict": "none"
+  },
+  "all|4h|bull|SIGNAL": {
+   "n": 2,
+   "ret5": 0.073,
+   "base5": 0.171,
+   "win5": 0.5,
+   "z": -0.08,
+   "events": 2,
+   "verdict": "few"
+  },
+  "all|4h|bull|WATCH": {
+   "n": 494,
+   "ret5": 0.278,
+   "base5": 0.171,
+   "win5": 0.557,
+   "z": 0.4,
+   "events": 101,
+   "verdict": "none"
+  },
+  "lead|1d|bear|SIGNAL": {
+   "n": 11,
+   "ret5": -0.969,
+   "base5": -0.273,
+   "win5": 0.364,
+   "z": -1.01,
+   "events": 11,
+   "verdict": "few"
+  },
+  "lead|1d|bear|WATCH": {
+   "n": 998,
+   "ret5": -0.214,
+   "base5": -0.273,
+   "win5": 0.463,
+   "z": 0.35,
+   "events": 185,
+   "verdict": "none"
+  },
+  "lead|1d|bull|SIGNAL": {
+   "n": 1,
+   "ret5": 3.581,
+   "base5": 0.273,
+   "win5": 1.0,
+   "z": null,
+   "events": 1,
+   "verdict": "few"
+  },
+  "lead|1d|bull|WATCH": {
+   "n": 748,
+   "ret5": 0.735,
+   "base5": 0.273,
+   "win5": 0.579,
+   "z": 1.57,
+   "events": 149,
+   "verdict": "weak"
+  },
+  "lead|1h|bear|SIGNAL": {
+   "n": 43,
+   "ret5": -0.069,
+   "base5": -0.045,
+   "win5": 0.419,
+   "z": -0.17,
+   "events": 39,
+   "verdict": "few"
+  },
+  "lead|1h|bear|WATCH": {
+   "n": 5197,
+   "ret5": 0.001,
+   "base5": -0.045,
+   "win5": 0.479,
+   "z": 1.37,
+   "events": 672,
+   "verdict": "none"
+  },
+  "lead|1h|bull|SIGNAL": {
+   "n": 24,
+   "ret5": -0.197,
+   "base5": 0.045,
+   "win5": 0.458,
+   "z": -0.74,
+   "events": 21,
+   "verdict": "few"
+  },
+  "lead|1h|bull|WATCH": {
+   "n": 4318,
+   "ret5": 0.091,
+   "base5": 0.045,
+   "win5": 0.527,
+   "z": 1.12,
+   "events": 629,
+   "verdict": "none"
+  },
+  "lead|2h|bear|SIGNAL": {
+   "n": 37,
+   "ret5": -0.505,
+   "base5": -0.082,
+   "win5": 0.405,
+   "z": -1.13,
+   "events": 33,
+   "verdict": "few"
+  },
+  "lead|2h|bear|WATCH": {
+   "n": 3237,
+   "ret5": -0.087,
+   "base5": -0.082,
+   "win5": 0.472,
+   "z": -0.12,
+   "events": 620,
+   "verdict": "none"
+  },
+  "lead|2h|bull|SIGNAL": {
+   "n": 13,
+   "ret5": -0.952,
+   "base5": 0.082,
+   "win5": 0.077,
+   "z": -4.21,
+   "events": 12,
+   "verdict": "few"
+  },
+  "lead|2h|bull|WATCH": {
+   "n": 2587,
+   "ret5": 0.079,
+   "base5": 0.082,
+   "win5": 0.522,
+   "z": -0.03,
+   "events": 564,
+   "verdict": "none"
+  },
+  "lead|4h|bear|SIGNAL": {
+   "n": 17,
+   "ret5": -0.026,
+   "base5": -0.171,
+   "win5": 0.353,
+   "z": 0.26,
+   "events": 14,
+   "verdict": "few"
+  },
+  "lead|4h|bear|WATCH": {
+   "n": 1596,
+   "ret5": -0.079,
+   "base5": -0.171,
+   "win5": 0.457,
+   "z": 1.12,
+   "events": 136,
+   "verdict": "none"
+  },
+  "lead|4h|bull|SIGNAL": {
+   "n": 4,
+   "ret5": 0.843,
+   "base5": 0.171,
+   "win5": 0.75,
+   "z": 0.98,
+   "events": 4,
+   "verdict": "few"
+  },
+  "lead|4h|bull|WATCH": {
+   "n": 1152,
+   "ret5": 0.208,
+   "base5": 0.171,
+   "win5": 0.563,
+   "z": 0.23,
+   "events": 136,
+   "verdict": "none"
+  }
+ },
  "method": {
   "bullish pattern before entry": {
    "variants": {
@@ -1789,6 +2079,17 @@
    "z": -1.6,
    "clear": false,
    "verdict": "worse"
+  },
+  "overall": {
+   "n": 83,
+   "avg": 1.773,
+   "win": 0.446,
+   "days": 18.8,
+   "hold_avg": 0.735,
+   "excess": 1.039,
+   "z": 0.81,
+   "events": 24,
+   "verdict": "weak"
   }
  },
  "missing": []

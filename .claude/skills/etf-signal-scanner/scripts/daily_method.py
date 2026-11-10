@@ -119,6 +119,20 @@ def _fmt(v, nd=2) -> str:
 DISCLAIMER = "_Daily long method (back-tested, screening only), not financial advice._"
 
 
+def method_backtest_line() -> str:
+    """The method's own track record, with the same EDGE / WEAK EDGE / NO EDGE flag as the patterns:
+    its trades against simply holding the ETF for as many days (edges.py, from backtest_exits.py)."""
+    import edges
+    import pattern_alerts
+    s = edges.get("method", "overall")
+    if not s:
+        return "_Back-test: not available (run backtest_exits.py)._"
+    tag = pattern_alerts.verdict_tag(s["verdict"])[1]
+    return (f"_Back-test · {tag}: {s['n']} trades entered on the 4h confirmation and held until the daily MACD turned "
+            f"back ({s['days']:.0f} days on average): {s['win']:.0%} won, {s['avg']:+.1f}% on average on the underlying, vs "
+            f"{s['hold_avg']:+.1f}% for just holding the ETF as long{pattern_alerts.strength(s)}._")
+
+
 def pattern_warning(patterns_store: dict | None, ticker: str, before, entry: bool) -> list[str]:
     """A flagged line when a bullish daily / 4h breakout came in the week before: in the back-test
     (backtest_patterns.py Part 2) those method trades did worse in every variant tested."""
@@ -185,8 +199,7 @@ def update(store: dict, frames: dict, meta: dict, cfg: dict, now: dt.datetime,
                                   f"within {o['confirm_days']} trading days.",
                                   *( [f"Leveraged: **{funds}**"] if funds else []),
                                   *pattern_warning(patterns_store, t, now, entry=False),
-                                  "_Back-test: entered on the 4h confirmation, 45% of trades won, avg +1.8% on the "
-                                  "underlying (peak +6.6%) held until the daily MACD turned back._",
+                                  method_backtest_line(),
                                   DISCLAIMER])})
 
         # 2) waiting for the 4h + 1h confirmation
