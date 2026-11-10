@@ -33,7 +33,7 @@ import scan  # noqa: E402
 
 TFS = ("1h", "2h", "4h", "1d")
 KINDS = ("range", "flag", "pennant", "triangle", "rising_wedge", "falling_wedge", "double_bottom", "double_top",
-         "falling_channel", "rising_channel")
+         "falling_channel", "rising_channel", "small_channel_up", "small_channel_down")
 
 
 def known_at(t: pd.Timestamp, tf: str) -> pd.Timestamp:
@@ -87,7 +87,7 @@ def run_ticker(args):
 
 def part1(ev: pd.DataFrame, base: pd.DataFrame) -> list[str]:
     out = ["Part 1: pattern breakouts on their own (% = underlying, in the breakout's direction, no costs)",
-           f"  {'tf':<4}{'pattern':<12}{'side':<6}{'n':>6}{'/ETF/yr':>8}{'ret+3':>8}{'ret+5':>8}{'ret+10':>8}{'win+5':>7}"
+           f"  {'tf':<4}{'pattern':<20}{'side':<6}{'n':>6}{'/ETF/yr':>8}{'ret+3':>8}{'ret+5':>8}{'ret+10':>8}{'win+5':>7}"
            f"{'target':>8}{'failed':>8}{'base+5':>8}   {'ret+5 1st | 2nd half':>22}"]
     n_etf = max(1, ev.ticker.nunique())
     for tf in TFS:
@@ -97,13 +97,13 @@ def part1(ev: pd.DataFrame, base: pd.DataFrame) -> list[str]:
                 g = ev[(ev.tf == tf) & (ev.kind == kind) & (ev.direction == d)]
                 if len(g) < 8:
                     if len(g):
-                        out.append(f"  {tf:<4}{kind:<12}{d:<6}{len(g):>6}  (too few)")
+                        out.append(f"  {tf:<4}{kind:<20}{d:<6}{len(g):>6}  (too few)")
                     continue
                 b = base[(base.tf == tf) & (base.direction == d)]
                 b5 = np.average(b.ret5, weights=b.n)
                 mid = g.time.min() + (g.time.max() - g.time.min()) / 2
                 a, z = g[g.time < mid], g[g.time >= mid]
-                out.append(f"  {tf:<4}{kind:<12}{d:<6}{len(g):>6}{len(g) / n_etf / years:>8.1f}{g.ret3.mean():>7.2f}%"
+                out.append(f"  {tf:<4}{kind:<20}{d:<6}{len(g):>6}{len(g) / n_etf / years:>8.1f}{g.ret3.mean():>7.2f}%"
                            f"{g.ret5.mean():>7.2f}%{g.ret10.mean():>7.2f}%{(g.ret5.dropna() > 0).mean():>7.0%}"
                            f"{g.target.dropna().astype(float).mean():>8.0%}{g.failed.dropna().astype(float).mean():>8.0%}"
                            f"{b5:>7.2f}%   {a.ret5.mean():>+7.2f}% | {z.ret5.mean():>+6.2f}%")
@@ -122,6 +122,9 @@ def tag_trades(ev: pd.DataFrame, trades_csv: Path) -> pd.DataFrame:
     tr = tr[(tr.side == "long") & tr.exit.isin(["macd-back", "d-ob-turn"])].copy()
     ev = ev.copy()
     ev["known"] = pd.to_datetime(ev["known"], utc=True)
+    # small channels are left out: this warning was tested on the other patterns, and adding a kind
+    # would quietly change which trades count as "after a bullish breakout"
+    ev = ev[~ev.kind.astype(str).str.startswith("small_channel")]
     pats = {k: g for k, g in ev[ev.tf.isin(["1d", "4h"])].groupby("ticker")}
 
     def tag(row, direction):

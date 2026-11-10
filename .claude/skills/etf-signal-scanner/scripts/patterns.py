@@ -39,6 +39,12 @@ mirror images (except cup and handle, bullish only).
               parallel line through the lowest low since (rising: the mirror).
               Breakout: a close above a falling channel / below a rising one.
               Target: the channel's width.
+  small_channel_up / small_channel_down  a pause after a sharp run up / drop (the
+              flag's pole): 5-15 candles between two parallel lines that ride the
+              wicks, no taller than 40% of the run and clearly flatter than it; it
+              may keep creeping the run's way (a flag may not). Breaks either way:
+              a close above the upper line or below the lower one. Target: the
+              channel's height. (_small_channel)
   double_bottom / double_top  two swing lows within 0.6 ATR, 8-60 candles apart,
               no lower low between, the peak between them (neckline) >= 2 ATR
               higher; breakout: a close above the neckline within 40 candles of
@@ -135,6 +141,83 @@ def _flag(h, l, c, a, i, d):
                     lines = [(x0, -y0, x1, -y1) for x0, y0, x1, y1 in lines]
                 return {"kind": kind, "start": s, "level": upper_i, "target": upper_i + d * rise, "lines": lines,
                         "pole": (s, t)}
+    return None
+
+
+SMALL_LENS = range(15, 4, -1)   # candles in a small channel: the longest stretch that fits, 5-15
+SMALL_WIDTH = 0.4               # its height (line to line): at most this share of the run before it
+SMALL_GIVE_BACK = 0.5           # ...and it gives back at most this share of the run
+SMALL_SLOPE = 1 / 3             # its lines climb at most this fast, as a share of the run's own pace
+SMALL_DRIFT = 0.5               # ...and over its whole length move at most this share of the run
+
+
+def _small_channel(h, l, c, a, i, d, run, memo=None):
+    """A small channel after a sharp run, breaking at candle i (SOXX 1h, Nov 9 2026: the user boxed the
+    pause after a +7.5% morning in a tight channel that kept creeping up -- too short for the swing-based
+    channels, and not a flag, whose highs must stay under the pole's top).
+    run = 1: after a run up (the flag's pole: >= POLE_ATR ATRs in 3-10 candles, ending at its own peak);
+    run = -1: after a drop (the mirror). Then 5-15 candles between two parallel lines: the slope is the
+    best-fit line through the candles' midpoints, the upper line sits on the highest high and the lower
+    on the lowest low (so every wick is inside), each line touched at least twice (within TOUCH_ATR).
+    The channel is no taller than SMALL_WIDTH of the run, gives back <= SMALL_GIVE_BACK of it, and is
+    clearly flatter than the run (SMALL_SLOPE, SMALL_DRIFT). The longest stretch that fits is the channel.
+    Breakout (d = 1 up / -1 down): a close past the line. Target: the channel's height.
+    memo: a dict kept for one detect() call, so the run at each candle and the channel before each
+    candle are worked out once (they depend on earlier candles only)."""
+    hh, ll, cc = (h, l, c) if run > 0 else (-l, -h, -c)     # mirror a drop into a run up
+    memo = {} if memo is None else memo
+    if ("shape", run, i) not in memo:
+        memo["shape", run, i] = _small_shape(hh, ll, a, i, run, memo)
+    shape = memo["shape", run, i]
+    if shape is None:
+        return None
+    f0, t, s, low_at, m, top, bot = shape
+    line = (top if d * run > 0 else bot) + m * i             # the line this close has to clear
+    if (cc[i] - line) * d * run <= 0:
+        return None                                          # still inside the channel
+    lines = [(f0, m * f0 + top, i, m * i + top), (f0, m * f0 + bot, i, m * i + bot), (low_at, ll[low_at], t, hh[t])]
+    if run < 0:
+        line = -line
+        lines = [(x0, -y0, x1, -y1) for x0, y0, x1, y1 in lines]
+    return {"kind": "small_channel_up" if run > 0 else "small_channel_down", "start": s, "first": f0,
+            "level": line, "target": line + d * (top - bot), "lines": lines, "pole": (s, t)}
+
+
+def _small_shape(hh, ll, a, i, run, memo):
+    """The small channel made of the candles before candle i (mirrored prices: the run is up), or None:
+    (first candle, the run's top, the run's start, the run's low, slope, upper offset, lower offset)."""
+    for f in SMALL_LENS:
+        f0 = i - f                                           # first channel candle
+        t = f0 - 1                                           # the run's top
+        if t < 12:
+            continue
+        if ("run", run, t) not in memo:
+            memo["run", run, t] = None
+            for p in POLE_LENS:
+                s = t - p
+                if s < 0:
+                    break
+                rise = hh[t] - ll[s:t + 1].min()
+                if rise >= POLE_ATR * a[t] and hh[s:t].max(initial=-np.inf) <= hh[t]:
+                    memo["run", run, t] = (s, rise, s + int(np.argmin(ll[s:t + 1])))
+                    break
+        if memo["run", run, t] is None:
+            continue
+        s, rise, low_at = memo["run", run, t]
+        fh, fl = hh[f0:i], ll[f0:i]
+        if hh[t] - fl.min() > SMALL_GIVE_BACK * rise:
+            continue
+        x = np.arange(f0, i, dtype=float)
+        m = float(np.polyfit(x, (fh + fl) / 2, 1)[0])
+        top, bot = float((fh - m * x).max()), float((fl - m * x).min())
+        width = top - bot
+        steep = abs(m) * (f - 1) > SMALL_DRIFT * rise or abs(m) > SMALL_SLOPE * rise / max(1, t - low_at)
+        if width <= 0 or width > SMALL_WIDTH * rise or steep:
+            continue
+        tol = TOUCH_ATR * a[t]
+        if (fh - (m * x + top) >= -tol).sum() < 2 or (fl - (m * x + bot) <= tol).sum() < 2:
+            continue
+        return f0, t, s, low_at, m, top, bot
     return None
 
 
@@ -486,10 +569,12 @@ def _drawn_triangle(h, l, c, a, i, sh, sl_, d, ma=None):
             "level": level, "target": tgt, "lines": lines, "anchor": ph}
 
 
-def detect(df: pd.DataFrame, start: int = 40,
-           kinds=("range", "flag", "triangle", "wedge", "double", "channel"), state: dict | None = None) -> list[dict]:
+DEFAULT_KINDS = ("range", "flag", "triangle", "wedge", "double", "channel", "small_channel")
+
+
+def detect(df: pd.DataFrame, start: int = 40, kinds=DEFAULT_KINDS, state: dict | None = None) -> list[dict]:
     """Every pattern breakout from candle `start` on (each judged on candles up to it).
-    kinds: range, flag (flags + pennants), triangle, wedge, double, channel, cup_handle.
+    kinds: range, flag (flags + pennants), triangle, wedge, double, channel, small_channel, cup_handle.
     state: the memory of earlier breakouts (one breakout per channel / box / pole ...). Pass the same
     dict on each call to feed candles in one at a time: detect(df.iloc[:t + 1], start=t, state=st)
     for t = 40, 41, ... gives the same breakouts as one detect(df) call (replay_check.py checks this).
@@ -508,6 +593,8 @@ def detect(df: pd.DataFrame, start: int = 40,
     broken = st.setdefault("broken", set())
     last_range = st.setdefault("last_range", {})      # direction -> (candle, level) of the last range breakout
     last_double = st.setdefault("last_double", {})    # direction -> candle of the last double bottom / top breakout
+    last_small = st.setdefault("last_small", {})      # run (1 up / -1 down) -> candle of the last small-channel break
+    memo = {}                                         # small channels: runs and shapes already worked out
     for i in range(max(start, 40), len(df)):
         conv = _converging(h, l, c, a, i, sh, sl_) if {"triangle", "wedge", "channel"} & set(kinds) else []
         for d in (1, -1):
@@ -531,11 +618,18 @@ def detect(df: pd.DataFrame, start: int = 40,
                     found.append(rg)
             if db:
                 last_double[d] = i
-            if "flag" in kinds:
-                fl = _flag(h, l, c, a, i, d)
-                if fl and (fl["kind"], d, int(fl["pole"][0])) not in broken:    # one breakout per pole
-                    broken.add((fl["kind"], d, int(fl["pole"][0])))
-                    found.append(fl)
+            fl = _flag(h, l, c, a, i, d) if "flag" in kinds else None
+            if fl and (fl["kind"], d, int(fl["pole"][0])) not in broken:        # one breakout per pole
+                broken.add((fl["kind"], d, int(fl["pole"][0])))
+                found.append(fl)
+            if "small_channel" in kinds:
+                for run in (1, -1):
+                    sc = _small_channel(h, l, c, a, i, d, run, memo)
+                    # one break per channel: the next one is made of candles after this break. A flag or
+                    # pennant breaking the same way on this candle is the flag, not a small channel too
+                    if sc and last_small.get(run, -1) < sc["first"] and not (fl and run == d):
+                        last_small[run] = i
+                        found.append(sc)
             if "cup_handle" in kinds and d > 0:
                 found.append(_cup(h, l, c, a, i, ph))
             if "double" in kinds:

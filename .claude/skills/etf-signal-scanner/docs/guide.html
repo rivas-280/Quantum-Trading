@@ -291,7 +291,7 @@ scanner uses extended-hours, still-forming candles for those two. Live alerts ar
 <h2 id="patterns">Patterns, setups and gaps</h2>
 <p>When a regular-hours candle closes on 1h, 4h or daily, the scanner looks for:</p>
 <ul>
-  <li><b>Chart patterns:</b> ranges, flags, pennants, triangles, rising and falling wedges, rising and falling channels, double bottoms and tops.
+  <li><b>Chart patterns:</b> ranges, flags, pennants, triangles, rising and falling wedges, rising and falling channels, small channels (1h only), double bottoms and tops.
       The alert is the candle that <b>closes</b> beyond the pattern's line, and it gives the line's price and a pattern target.</li>
   <li><b>Setups:</b> a higher-low retest (long), a lower-high retest (short), and the three legs of a head-and-shoulders top or bottom.
       Each gives an entry at the close, a target and a stop.</li>
@@ -300,6 +300,18 @@ scanner uses extended-hours, still-forming candles for those two. Live alerts ar
 <p>Each alert also names the nearest unfilled gap in its direction as a possible target. Bearish alerts add a weekly RSI note.</p>
 <p>EDGE and WEAK EDGE alerts each get their own message with a chart that draws the pattern's lines, target and stop.
 Everything else goes into one grey <b>No edge</b> message, grouped by type. The 1h ones wait for a single message after 16:00.</p>
+<h3>Small channels (1h)</h3>
+<p>A small channel is a short pause after a sharp move: a run up or a drop of at least four ATRs within ten candles, then 5 to 15
+candles that stay between two parallel lines. The lines ride the wicks, so every high and low is inside. The channel is no taller
+than 40% of the move before it and clearly flatter than that move. Unlike a flag, it may keep creeping in the move's direction.</p>
+<p>The alert is the first 1h candle that <b>closes</b> above the upper line or below the lower one, and it names which: a breakout
+or breakdown, after a run up or after a drop. Each channel alerts once.</p>
+<p>All four kinds showed <b>no edge</b> on 1h in the back-test (3,352 breaks over about 2.9 years: the move five candles later was
+within 0.07 points of an average candle's in every case). Because you asked to see them drawn, each still gets its own grey
+⚪ <b>NO EDGE</b> post with a chart, about four or five a day across the 30 ETFs. To fold them into the no-edge list instead, set
+<code>small_channel_charts: false</code> in <code>config.yaml</code>; <code>small_channels: []</code> turns them off.</p>
+<p>They are drawn on regular-hours candles, like every other pattern, so a channel you draw in the Webull app across pre-market,
+after-hours and night candles will sit a little differently.</p>
 <p>The first time the scanner sees an ETF on a timeframe it only records a starting point, so old breakouts aren't posted as new.</p>
 
 <h2 id="weekly">Weekly channels and wedges</h2>
@@ -348,8 +360,9 @@ so a rule is only ever judged on what was known at that moment.</p>
 <p>When the whole market sells off, twenty ETFs can break the same kind of pattern in the same week and all bounce together.
 That looks like twenty wins but is one event. The scanner counts alerts in the same day, week or month as one,
 depending on how long the outcome takes to play out.</p>
-<h3>Where things stood on 9 November 2026</h3>
-<p>Of 142 rules, 1 was EDGE, 10 were WEAK EDGE, 4 were worse than average, 110 had no edge and 17 had too few cases.</p>
+<h3>Where things stood on 10 November 2026</h3>
+<p>Of 158 rules, 1 was EDGE, 11 were WEAK EDGE, 5 were worse than average, 123 had no edge and 18 had too few cases.
+The 16 small-channel rules added that day are in the count: the four live 1h ones had no edge.</p>
 <table>
   <tr><th>Rule</th><th>Result</th><th>Yardstick</th><th>Verdict</th></tr>
   <tr><td>Daily gap down of more than 2% fills within 20 days</td><td>69%</td><td>54% for a random day</td><td><span class="tag t-edge">✔ EDGE</span></td></tr>
@@ -373,6 +386,7 @@ it was because winners were larger than losers.</div>
   <tr><td>✅ EDGE · …</td><td>A pattern, setup or gap whose rule is clear of luck</td><td>Yes</td></tr>
   <tr><td>🟡 WEAK EDGE · …</td><td>A pattern, setup or gap whose rule beat its yardstick, but not clearly</td><td>Yes</td></tr>
   <tr><td>⚪ No edge in the back-test</td><td>The grouped list of everything else</td><td>No</td></tr>
+  <tr><td>⚪ NO EDGE · 1h small channel …</td><td>A small channel breaking, posted on its own so you can see it drawn</td><td>Yes</td></tr>
   <tr><td>📅 Weekly channels and wedges</td><td>The weekly digest, followed by one post per flagged ETF</td><td>On the per-ETF posts</td></tr>
   <tr><td>Daily long setup / Entry confirmed / Exit</td><td>The daily long method</td><td>Yes</td></tr>
   <tr><td>Morning market outlook</td><td>Pullback risk for the day</td><td>When risk isn't LOW</td></tr>

@@ -70,7 +70,9 @@ thresholds, lengths, timeframes, the loop interval and the ticker universe
      and `pattern_alerts.weak` (chart-pattern / setup / gap alerts the back-tests flag
      EDGE or WEAK EDGE), then the count of `no_edge` ones (listed in one Slack message;
      1h ones are held for a single message after the 16:00 candle) and whether the
-     weekly channel / wedge digest went out. These come from pattern_alerts.py on
+     weekly channel / wedge digest went out. Small channels (a tight 5-15 candle pause
+     after a sharp run, 1h only, `pattern_alerts.small_channels`) post on their own with a
+     chart even though all four kinds are NO EDGE. These come from pattern_alerts.py on
      regular-hours 1h / 4h / daily candles that just closed; the flags come from
      backtest_edges.json (edges.py). EDGE = beat its comparison in both halves of the
      back-test AND 2+ standard errors clear over 20+ separate events (alerts close

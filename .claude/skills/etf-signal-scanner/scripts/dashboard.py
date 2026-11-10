@@ -504,7 +504,7 @@ EMOJI = {":white_check_mark:": "✔", ":large_yellow_circle:": "◐", ":white_ci
 VERDICTS = {"edge": "✔  EDGE", "weak": "◐  WEAK EDGE", "worse": "▼  Worse than average", "none": "○  No edge",
             "few": "…  Too few to tell"}
 VERDICT_ORDER = {"edge": 0, "weak": 1, "worse": 2, "none": 3, "few": 4}
-FEED_ICONS = {"EDGE": "✔", "WEAK EDGE": "◐", "No-edge list": "○", "Weekly": "▦", "Signal": "★", "Watch": "☆",
+FEED_ICONS = {"EDGE": "✔", "WEAK EDGE": "◐", "No-edge list": "○", "No edge": "○", "Weekly": "▦", "Signal": "★", "Watch": "☆",
               "Signal ended": "✖", "Daily method": "◆", "Outlook": "☀", "Status": "·"}
 ALERT_KINDS = ("EDGE", "WEAK EDGE", "Signal", "Daily method")       # what counts as an alert in the tiles
 
@@ -914,7 +914,7 @@ class Dashboard(tk.Tk):
         ttk.Label(bar, text="Show").pack(side="left")
         self.feed_kind = tk.StringVar(value="Alerts only")
         box = ttk.Combobox(bar, textvariable=self.feed_kind, state="readonly", width=18, values=(
-            "Alerts only", "Everything", "EDGE", "WEAK EDGE", "Signal", "Daily method", "Weekly", "No-edge list",
+            "Alerts only", "Everything", "EDGE", "WEAK EDGE", "Signal", "Daily method", "Weekly", "No edge", "No-edge list",
             "Outlook", "Status"))
         box.pack(side="left", padx=(6, 14))
         box.bind("<<ComboboxSelected>>", lambda e: self.fill_feed())

@@ -209,3 +209,66 @@ def test_scorecard_lists_every_rule_once():
     assert all(r["verdict"] in dashboard.VERDICTS for r in rows)
     assert rows[0]["verdict"] == min((r["verdict"] for r in rows), key=dashboard.VERDICT_ORDER.get)   # best first
     assert len({(r["area"], r["rule"], r["tf"]) for r in rows}) == len(rows)
+
+
+# ---------------------------------------------------------------- small channels
+def run_then_pause(pause, last_close):
+    """60 quiet candles near 100, a 5-candle run up to ~107.5, the `pause` closes, then one last candle."""
+    closes = [100 + 0.2 * (-1) ** k for k in range(60)] + [101.5, 103, 104.5, 106, 107.5] + list(pause) + [last_close]
+    c = np.asarray(closes, dtype=float)
+    o = np.r_[c[0], c[:-1]]
+    idx = pd.date_range("2026-06-01 09:30", periods=len(c), freq="60min", tz=ET)
+    return pd.DataFrame({"open": o, "high": np.maximum(o, c) + 0.4, "low": np.minimum(o, c) - 0.4, "close": c,
+                         "volume": 1000.0}, index=idx)
+
+
+def test_small_channel_that_keeps_creeping_up_breaks_down():
+    import patterns
+    df = run_then_pause([107.6, 107.75, 107.9, 108.05, 108.2, 108.35], 105.5)
+    ev = [e for e in patterns.detect(df) if e["i"] == len(df) - 1]
+    assert [(e["kind"], e["direction"]) for e in ev] == [("small_channel_up", "bear")]
+    e = ev[0]
+    top, bottom = e["lines"][0], e["lines"][1]
+    assert top[0] == bottom[0] == 65 and top[3] > bottom[3] and top[3] - top[1] == pytest.approx(bottom[3] - bottom[1])
+    assert df["low"].iloc[65:71].min() >= bottom[1] - 1e-9                         # every wick inside the lines
+    assert e["level"] == pytest.approx(bottom[3]) and e["target"] < e["level"]
+
+
+def test_small_channel_is_quiet_while_price_is_inside_and_breaks_once():
+    import patterns
+    df = run_then_pause([107.6, 107.75, 107.9, 108.05, 108.2, 108.35], 108.4)        # still inside
+    assert not [e for e in patterns.detect(df) if e["kind"].startswith("small_channel")]
+    df = run_then_pause([107.6, 107.75, 107.9, 108.05, 108.2, 108.35, 105.5, 105.0], 104.5)
+    hits = [e["i"] for e in patterns.detect(df) if e["kind"] == "small_channel_up"]
+    assert hits == [71]                                                            # the first close below, not the next ones
+
+
+def test_a_flag_stays_a_flag():
+    import patterns
+    df = run_then_pause([107.0, 106.8, 106.9, 106.7, 106.8], 108.6)                  # under the run's top, then up
+    kinds = {e["kind"] for e in patterns.detect(df) if e["i"] == len(df) - 1}
+    assert kinds & {"flag", "pennant"} and not any(k.startswith("small_channel") for k in kinds)
+
+
+def test_webull_last_half_hour_candle_is_its_own_candle():
+    idx = pd.DatetimeIndex(["2026-11-09 13:30", "2026-11-09 14:30", "2026-11-09 15:00", "2026-11-10 09:30"], tz=ET)
+    h1 = pd.DataFrame({"open": [1.0, 2, 3, 4], "high": [1.0, 2, 3, 4], "low": [1.0, 2, 3, 4], "close": [1.0, 2, 3, 4],
+                       "volume": 1.0}, index=idx)
+    out = pa.restamp_half_hour(h1)
+    assert [t.strftime("%H:%M") for t in out.index] == ["13:30", "14:30", "15:30", "09:30"]
+    hourly = scan.resample_session(out, 60, scan.SESSION_OPEN)
+    assert len(hourly) == 4 and hourly["close"].tolist() == [1.0, 2.0, 3.0, 4.0]    # nothing merged into 14:30
+    assert pa.restamp_half_hour(out).equals(out)                                   # Yahoo-style stamps: unchanged
+
+
+def test_small_channel_alert_wording_and_feed():
+    it = {"family": "pattern", "ticker": "SOXX", "tf": "1h", "kind": "small_channel_up", "direction": "bear",
+          "level": 145.84, "target": 142.70, "price": 145.0, "time": pd.Timestamp("2026-11-10 09:30", tz=ET)}
+    assert pa.title(it) == "small channel breakdown after a run up"
+    assert "below the small channel's lower line at $145.84" in pa.detail(it) and "$142.70 (-1.6%)" in pa.detail(it)
+    assert "already more than the channel's height past it" in pa.detail({**it, "price": 142.0})
+    text = pa.edge_message(it, {"SOXX": {"name": "Semiconductors"}}, "bt", [], "none")
+    assert text.startswith(":white_circle: **NO EDGE · 1h small channel breakdown after a run up: SOXX**")
+    e = scan.feed_entry(text)
+    assert (e["kind"], e["ticker"]) == ("No edge", "SOXX")
+    assert pa.settings({})["small_tfs"] == ["1h"] and pa.settings({"pattern_alerts": {"small_channels": []}})["small_tfs"] == []

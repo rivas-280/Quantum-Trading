@@ -3,7 +3,8 @@
 Everything the pattern work built, posted when it happens on a finished candle:
   patterns  patterns.py breakouts: ranges, bull / bear flags and pennants,
             triangles, rising / falling wedges, double bottoms / tops, falling /
-            rising channels
+            rising channels, and small channels (pattern_alerts.small_channels: 1h;
+            these post on their own with a chart even when NO EDGE)
   setups    setups.py: higher-low / lower-high retests and the head & shoulders legs
   gaps      a new daily gap (gaps.py). Every pattern / setup alert also names the
             nearest unfilled gap as a target, and bearish ones the weekly RSI 14
@@ -12,7 +13,8 @@ Everything the pattern work built, posted when it happens on a finished candle:
             position (trendlines.py, fitted on the last 7 years)
 The candles are regular-hours (4h = 09:30-13:30 and 13:30-16:00), the same ones the
 back-tests measured, so the flags fit them; they're rebuilt from Webull 1h candles
-(Webull's own 4h candles start at 12:00) or Yahoo's.
+(Webull's own 4h candles start at 12:00, and its last half-hour candle of the day is
+stamped 15:00: restamp_half_hour) or Yahoo's.
 
 The flag comes from backtest_edges.json (edges.py, rebuilt by every back-test):
   EDGE     its own Slack message, with a chart of the pattern
@@ -55,6 +57,10 @@ PATTERN_NAMES = {
     ("double_bottom", "bull"): "double bottom breakout", ("double_top", "bear"): "double top breakdown",
     ("falling_channel", "bull"): "falling channel breakout", ("rising_channel", "bear"): "rising channel breakdown",
     ("cup_handle", "bull"): "cup and handle breakout",
+    ("small_channel_up", "bull"): "small channel breakout after a run up",
+    ("small_channel_up", "bear"): "small channel breakdown after a run up",
+    ("small_channel_down", "bull"): "small channel breakout after a drop",
+    ("small_channel_down", "bear"): "small channel breakdown after a drop",
 }
 LINE_NAMES = {"range": "the box", "flag": "the flag's upper line", "pennant": "the pennant", "triangle": "the triangle",
               "rising_wedge": "the wedge's lower line", "falling_wedge": "the wedge's upper line",
@@ -78,6 +84,8 @@ def settings(cfg: dict) -> dict:
             "setups": bool(p.get("setups", True)), "gaps": bool(p.get("gaps", True)),
             "weekly": bool(p.get("weekly", True)), "charts": bool(p.get("charts", True)),
             "hold_1h": bool(p.get("no_edge_1h_at_close", True)),
+            "small_tfs": list(p["small_channels"] if p.get("small_channels") is not None else ["1h"]),
+            "small_charts": bool(p.get("small_channel_charts", True)),
             "max_late": int(p.get("max_late_candles", 2)), "chart_bars": int(p.get("chart_bars", 90))}
 
 
@@ -144,6 +152,19 @@ def _finished(df: pd.DataFrame, tf: str, now: dt.datetime) -> pd.DataFrame:
     return df.iloc[:keep]
 
 
+def restamp_half_hour(h1: pd.DataFrame) -> pd.DataFrame:
+    """Regular-hours 1h candles start on the half hour (09:30 ... 15:30). Webull stamps the day's last,
+    half-hour candle (15:30-16:00) an hour before its end, at 15:00, so it used to be merged into the
+    14:30 candle: six candles a day, the last one 90 minutes, where the back-tests (Yahoo) had seven.
+    Any candle stamped on the hour is moved 30 minutes later (Yahoo's are already on the half hour)."""
+    off = np.asarray(h1.index.minute == 0)
+    if not off.any():
+        return h1
+    out = h1.copy()
+    out.index = h1.index.where(~off, h1.index + pd.Timedelta(minutes=30))
+    return out[~out.index.duplicated(keep="first")].sort_index()
+
+
 def rth_candles(tickers: list[str], tfs: list[str], cfg: dict, frames: dict, source: str) -> tuple[dict, list[str]]:
     """{(ticker, tf): regular-hours OHLCV}: intraday ones built from 1h candles anchored at 09:30
     (Webull in one batched call, else Yahoo); daily = the scan's own daily candles."""
@@ -174,6 +195,7 @@ def rth_candles(tickers: list[str], tfs: list[str], cfg: dict, frames: dict, sou
             except Exception as exc:
                 errors.append(f"{t} 1h candles: {type(exc).__name__}: {exc}")
                 continue
+        h1 = restamp_half_hour(h1)
         t_ = h1.index.time
         h1 = h1[(t_ >= scan.SESSION_OPEN) & (t_ < scan.SESSION_CLOSE)]
         for tf in intraday:
@@ -196,6 +218,11 @@ def _when(ts: pd.Timestamp, tf: str) -> str:
 
 
 BADGES = {"edge": ":white_check_mark:", "weak": ":large_yellow_circle:"}
+NO_EDGE_BADGE = ":white_circle:"                     # a no-edge alert that still gets its own post (small channels)
+
+
+def is_small_channel(kind: str) -> bool:
+    return str(kind).startswith("small_channel")
 
 
 def strength(s: dict | None) -> str:
@@ -306,9 +333,13 @@ def _items_for(t: str, tf: str, df: pd.DataFrame, new: set[int], o: dict, cfg: d
     items, recent = [], []
     c = df["close"].to_numpy(float)
     last = candle_close(df.index[-1], tf)
-    for e in pt.detect(df, start=40):
+    kinds = tuple(k for k in pt.DEFAULT_KINDS if k != "small_channel" or tf in o["small_tfs"])
+    for e in pt.detect(df, start=40, kinds=kinds):
         known = candle_close(e["time"], tf)
-        if known > last - pd.Timedelta(days=RECENT_DAYS):
+        small = is_small_channel(e["kind"])
+        # small channels stay out of the daily method's "bullish breakout before entry" warning: that
+        # warning was back-tested on the other patterns only
+        if known > last - pd.Timedelta(days=RECENT_DAYS) and not small:
             recent.append({"tf": tf, "kind": e["kind"], "direction": e["direction"], "known": known.isoformat(),
                            "level": float(e["level"])})
         if e["i"] in new and e["direction"] in o["directions"]:
@@ -364,6 +395,12 @@ def title(item: dict) -> str:
 def detail(item: dict) -> str:
     if item["family"] == "pattern":
         word = "above" if item["direction"] == "bull" else "below"
+        if is_small_channel(item["kind"]):
+            past = (item["target"] - item["price"]) * (1 if word == "above" else -1) <= 0
+            return (f"Closed {word} the small channel's {'upper' if word == 'above' else 'lower'} line at "
+                    f"${_p(item['level'])} · " + (
+                        f"already more than the channel's height past it (${_p(item['target'])})" if past else
+                        f"the channel's height from there: ${_p(item['target'])} ({_pct(item['target'], item['price'])})"))
         return (f"Closed {word} {LINE_NAMES.get(item['kind'], 'the pattern')} at ${_p(item['level'])} · "
                 f"pattern target ${_p(item['target'])} ({_pct(item['target'], item['price'])})")
     if item["family"] == "setup":
@@ -398,7 +435,7 @@ def edge_message(item: dict, meta: dict, bt: str, gap_lines: list[str], verdict:
     bull = item["direction"] == "bull"
     info = meta.get(item["ticker"], {})
     funds = info.get("funds_bull" if bull else "funds_bear", "")
-    head = (f"{BADGES.get(verdict, BADGES['edge'])} **{verdict_tag(verdict)[1]} · {item['tf']} {title(item)}: "
+    head = (f"{BADGES.get(verdict, NO_EDGE_BADGE)} **{verdict_tag(verdict)[1]} · {item['tf']} {title(item)}: "
             f"{item['ticker']}** ({info.get('name', item['ticker'])}) · "
             f"${_p(item['price'])} · {_when(item['time'], item['tf'])}")
     return "\n".join([head, detail(item), f"Back-test: {bt}.", *gap_lines,
@@ -528,7 +565,9 @@ def run(store: dict, cfg: dict, scan_result: dict, frames: dict, now: dt.datetim
             if tgt:
                 it["gap"] = {"bottom": float(tgt["bottom"]), "top": float(tgt["top"]), "label": f"{tgt['time']:%b %d}"}
             edge, tag = verdict_tag(verdict)
-            if edge:
+            # a small channel is drawn even with no edge: its own post and chart, tagged as what it is
+            drawn = it["family"] == "pattern" and is_small_channel(it["kind"]) and o["small_charts"] and o["no_edge"]
+            if edge or drawn:
                 df = it["df"].iloc[:it["i"] + 1]
                 fkey = (it["ticker"], it["tf"], "rth")
                 if fkey not in chart_frames:
@@ -541,7 +580,7 @@ def run(store: dict, cfg: dict, scan_result: dict, frames: dict, now: dt.datetim
                     "funds": meta[it["ticker"]]["funds_bull" if it["direction"] == "bull" else "funds_bear"],
                     "frame_key": list(fkey), "upto": it["i"], "overlay": chart_overlay(it, df),
                     "note": "alert candle"}
-                notes.append({"ticker": it["ticker"], "kind": f"{it['family']}:{it['kind']}", "edge": True,
+                notes.append({"ticker": it["ticker"], "kind": f"{it['family']}:{it['kind']}", "edge": edge,
                               "verdict": verdict, "text": edge_message(it, meta, bt, gl, verdict), "chart": chart})
             else:
                 no_edge.append(no_edge_row(it, verdict, bt, gl))

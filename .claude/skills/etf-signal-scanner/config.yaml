@@ -221,7 +221,7 @@ outlook:
 #              below less likely to be reached (only 9 separate events)
 #   NO EDGE  grouped by type in a single "no edge" message per scan
 # patterns: ranges, flags, pennants, triangles, wedges, double bottoms / tops,
-# channels; setups: higher-low / lower-high retests, head & shoulders legs;
+# channels, small channels (1h); setups: higher-low / lower-high retests, head & shoulders legs;
 # gaps: new daily gaps, plus the nearest unfilled gap as a target in each alert
 # and the weekly-RSI note on bearish ones; weekly: a Friday-close digest of each
 # ETF's weekly channel / wedge position. The daily long method also warns when a
@@ -234,6 +234,9 @@ pattern_alerts:
   directions: [bull, bear]           # bearish ones had no edge in the mostly rising 2022-2026 market
   no_edge: true                      # false = post only the EDGE / WEAK EDGE ones
   no_edge_1h_at_close: true          # 1h no-edge lines: one message after the 16:00 candle, not one an hour
+  small_channels: [1h]               # timeframes that alert on small channels (a tight 5-15 candle pause
+                                     # after a sharp run, breaking either way); [] = off
+  small_channel_charts: true         # a small channel gets its own post with the chart even when NO EDGE
   setups: true
   gaps: true
   weekly: true

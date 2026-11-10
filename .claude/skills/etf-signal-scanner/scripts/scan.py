@@ -1600,6 +1600,7 @@ FEED_FILE = SKILL_DIR / "state" / "alert_feed.jsonl"     # every message sent to
 FEED_KEEP = 600
 _FEED_KINDS = (                                           # (lower-case text in the first line, kind)
     ("**weak edge ·", "WEAK EDGE"), ("**edge ·", "EDGE"), ("**no edge in the back-test", "No-edge list"),
+    ("**no edge", "No edge"), ("**not back-tested", "No edge"),
     ("**weekly channels and wedges", "Weekly"), ("ended:", "Signal ended"), ("ish signal:", "Signal"),
     ("ish watch:", "Watch"), ("daily long", "Daily method"), ("entry confirmed", "Daily method"),
     ("taking profit", "Daily method"), ("setup failed", "Daily method"), ("exit", "Daily method"),
