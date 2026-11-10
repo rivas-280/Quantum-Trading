@@ -1,0 +1,444 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ETF Signal Scanner: guide</title>
+<style>
+  :root { --ink:#1a1a19; --muted:#6b6a63; --page:#f3f2ee; --card:#fcfcfb; --line:#e1e0d9; --head:#1f2328;
+          --good:#0ca30c; --warn:#fab219; --crit:#d03b3b; --info:#2a6fdb; }
+  * { box-sizing:border-box; }
+  html { scroll-behavior:smooth; }
+  body { margin:0; background:var(--page); color:var(--ink); font:16px/1.6 "Segoe UI",system-ui,sans-serif; }
+  header { background:var(--head); color:#fff; padding:28px 40px; }
+  header h1 { margin:0 0 4px; font-size:28px; }
+  header p { margin:0; color:#b9b8b0; }
+  .wrap { display:flex; gap:36px; max-width:1240px; margin:0 auto; padding:28px 40px 80px; align-items:flex-start; }
+  nav { position:sticky; top:20px; flex:0 0 230px; font-size:14px; background:var(--card); border:1px solid var(--line);
+        border-radius:8px; padding:14px 16px; max-height:calc(100vh - 40px); overflow:auto; }
+  nav b { display:block; margin:10px 0 4px; color:var(--muted); font-size:11px; letter-spacing:.06em; text-transform:uppercase; }
+  nav b:first-child { margin-top:0; }
+  nav a { display:block; color:var(--ink); text-decoration:none; padding:3px 0; }
+  nav a:hover { color:var(--info); }
+  main { flex:1; min-width:0; max-width:900px; }
+  h2 { font-size:23px; margin:44px 0 10px; padding-top:14px; border-top:1px solid var(--line); }
+  h2:first-child { margin-top:0; border-top:0; padding-top:0; }
+  h3 { font-size:18px; margin:26px 0 6px; }
+  p, li { max-width:74ch; }
+  code { background:#ebeae4; padding:1px 5px; border-radius:4px; font:14px Consolas,monospace; }
+  pre { background:var(--head); color:#f3f2ee; padding:12px 14px; border-radius:6px; overflow:auto; font:14px Consolas,monospace; }
+  img { max-width:100%; border:1px solid var(--line); border-radius:8px; margin:10px 0 4px; display:block; }
+  .cap { color:var(--muted); font-size:14px; margin:0 0 14px; }
+  table { border-collapse:collapse; width:100%; margin:12px 0 18px; font-size:15px; background:var(--card); }
+  th, td { text-align:left; padding:8px 10px; border:1px solid var(--line); vertical-align:top; }
+  th { background:#ebeae4; font-size:13px; }
+  .box { background:var(--card); border:1px solid var(--line); border-left:5px solid var(--info); border-radius:6px;
+         padding:12px 16px; margin:14px 0; max-width:78ch; }
+  .box.warn { border-left-color:var(--warn); }
+  .box.good { border-left-color:var(--good); }
+  .tag { display:inline-block; padding:1px 8px; border-radius:10px; font-size:13px; font-weight:600; white-space:nowrap; }
+  .t-edge { background:#e3f5e3; } .t-weak { background:#fdf3d7; } .t-none { background:#ebeae4; } .t-worse { background:#fbe6e6; }
+  kbd { border:1px solid #c3c2b7; border-bottom-width:2px; border-radius:4px; padding:0 6px; font:13px Consolas,monospace; background:#fff; }
+  ol.steps li { margin:6px 0; }
+  footer { color:var(--muted); font-size:14px; margin-top:50px; border-top:1px solid var(--line); padding-top:14px; }
+  @media (max-width:900px) { .wrap { display:block; padding:20px; } nav { position:static; margin-bottom:24px; max-height:none; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>ETF Signal Scanner: guide</h1>
+  <p>How to use the dashboard, what every Slack message means, and how the scanner works. Written 10 November 2026.</p>
+</header>
+<div class="wrap">
+<nav>
+  <b>Start here</b>
+  <a href="#what">What the scanner does</a>
+  <a href="#daily">A normal day</a>
+  <b>The dashboard</b>
+  <a href="#header">Header and buttons</a>
+  <a href="#tiles">Yellow bar and tiles</a>
+  <a href="#live">Live tab</a>
+  <a href="#feed">Alert feed tab</a>
+  <a href="#score">Back-test scorecard tab</a>
+  <a href="#health">Health tab</a>
+  <a href="#settings">Settings</a>
+  <b>How to</b>
+  <a href="#howto">Common jobs</a>
+  <a href="#trouble">When something is wrong</a>
+  <b>How it works</b>
+  <a href="#candles">Data and candles</a>
+  <a href="#signals">Signals and watches</a>
+  <a href="#patterns">Patterns, setups and gaps</a>
+  <a href="#weekly">Weekly channels and wedges</a>
+  <a href="#method">Daily long method</a>
+  <a href="#other">Outlook, heartbeat, 20 MA moves</a>
+  <a href="#edge">EDGE, WEAK EDGE, NO EDGE</a>
+  <a href="#slack">Slack messages at a glance</a>
+  <b>Reference</b>
+  <a href="#etfs">The 30 ETFs</a>
+  <a href="#files">Files and upkeep</a>
+</nav>
+<main>
+
+<h2 id="what">What the scanner does</h2>
+<p>The scanner watches 30 ETFs that have leveraged versions. Every 15 minutes, Monday to Friday from 04:00 to 20:00 Eastern,
+it downloads fresh candles, checks them against a set of rules, and posts what it finds to the Slack channel <b>#etf-scanner</b>.
+When a rule fires it tells you which leveraged or inverse fund matches the idea, for example SOXL for a bullish setup on SOXX.</p>
+<p>It runs in the background as a Windows task called <b>ETF Signal Scanner</b>. The dashboard is only a window onto it:
+closing the dashboard does not stop the scanner.</p>
+<div class="box warn"><b>It is a screening tool.</b> It points at charts worth looking at and tells you what the back-tests say
+about each kind of alert. It never places trades, and nothing in it is financial advice.</div>
+<p>It looks for five kinds of thing:</p>
+<table>
+  <tr><th>What</th><th>In one line</th><th>Checked on</th></tr>
+  <tr><td><a href="#signals">Signals and watches</a></td><td>Oversold with the MACD about to turn up and price through the lower Bollinger band, or the overbought mirror</td><td>1h, 2h, 4h, daily</td></tr>
+  <tr><td><a href="#patterns">Patterns, setups and gaps</a></td><td>Breakouts from flags, wedges, channels and the like; higher-low retests and head-and-shoulders legs; new daily gaps</td><td>1h, 4h, daily candles as they close</td></tr>
+  <tr><td><a href="#weekly">Weekly channels and wedges</a></td><td>Where each ETF closed the week inside its long-term channel or wedge</td><td>Once a week, after Friday's close</td></tr>
+  <tr><td><a href="#method">Daily long method</a></td><td>A daily setup, an entry when the 4h confirms, an exit when the daily MACD turns back</td><td>Daily, 4h and 1h</td></tr>
+  <tr><td><a href="#other">Morning outlook</a></td><td>Broad-market pullback risk: LOW, ELEVATED or HIGH</td><td>Weekdays at 08:00</td></tr>
+</table>
+
+<h2 id="daily">A normal day</h2>
+<ol class="steps">
+  <li><b>08:00.</b> The morning outlook posts to Slack.</li>
+  <li><b>04:00 to 20:00.</b> A scan every 15 minutes. New signals post as they appear.</li>
+  <li><b>Each hour from 10:30.</b> Pattern checks run when a 1h candle closes. At <b>13:30 and 16:00</b> the 4h candles close,
+      and at <b>16:00</b> the daily candle closes too.</li>
+  <li><b>Just after 16:00.</b> One grey "No edge" message lists the day's 1h alerts, along with the 4h and daily ones.</li>
+  <li><b>Every 30 minutes, day and night.</b> A short heartbeat posts to <b>#heartbeat</b>. If that channel goes quiet, the scanner is down.</li>
+  <li><b>Friday, just after 16:00.</b> The weekly channels and wedges digest posts, followed by a chart for each flagged ETF.</li>
+</ol>
+<p>Your part is small: glance at the dashboard's tiles, read the alerts that matter in Slack or the Alert feed tab,
+and open a chart when one interests you.</p>
+
+<h2 id="header">Header and buttons</h2>
+<img src="img/live.png" alt="The dashboard's Live tab">
+<p class="cap">The dashboard. The dark header shows whether the scanner is running; the buttons control it.</p>
+<p>The coloured pill beside the title is the scanner's state:</p>
+<table>
+  <tr><th>Pill</th><th>Meaning</th></tr>
+  <tr><td>Running (green)</td><td>Scanning every 15 minutes and posting to Slack.</td></tr>
+  <tr><td>Running · market closed (grey)</td><td>Alive, waiting for the next session. Nothing is wrong.</td></tr>
+  <tr><td>Scanning now… (blue)</td><td>A scan is in progress. It takes one to two minutes.</td></tr>
+  <tr><td>Paused (yellow)</td><td>Alive but not scanning or posting until you press Start.</td></tr>
+  <tr><td>Not running (red)</td><td>The scanner has stopped. Press Start.</td></tr>
+</table>
+<table>
+  <tr><th>Button</th><th>What it does</th></tr>
+  <tr><td>▶ Start</td><td>Starts the scanner, or resumes it after a pause.</td></tr>
+  <tr><td>❚❚ Pause</td><td>Stops scanning and posting until you press Start. Slack confirms it.</td></tr>
+  <tr><td>⟳ Scan now (<kbd>F5</kbd>)</td><td>Runs a scan immediately, even outside scan hours.</td></tr>
+  <tr><td>↻ Restart</td><td>Stops the scanner cleanly and starts it again, so it loads the latest code and <code>config.yaml</code>. No administrator window is needed.</td></tr>
+  <tr><td>? Guide (<kbd>F1</kbd>)</td><td>Opens this page.</td></tr>
+  <tr><td>⚙ Settings</td><td>Chooses what gets posted to Slack. See <a href="#settings">Settings</a>.</td></tr>
+  <tr><td>20 MA moves</td><td>Shows how far price moved back to its 20-period average after each signal.</td></tr>
+  <tr><td>Connect Webull</td><td>Renews the Webull data login. Approve the request in the Webull app.</td></tr>
+  <tr><td>Open log</td><td>Opens the scanner's log file in a text editor.</td></tr>
+</table>
+<p>Hover over any button or tile for a one-line reminder.</p>
+
+<h2 id="tiles">Yellow bar and tiles</h2>
+<p>A <b>yellow bar</b> appears under the header only when something needs you. It shows the most important item and says how many more
+are listed in the Health tab. The items it can raise:</p>
+<ul>
+  <li>The scanner is running older code than the files on disk. The bar has a <b>Restart now</b> button.</li>
+  <li>No Slack webhook is saved, or the heartbeat post is failing.</li>
+  <li>Webull data is unavailable and the backup (Yahoo Finance) is in use.</li>
+  <li>The Webull login runs out within two days.</li>
+  <li>The last scan had errors.</li>
+</ul>
+<p>The six <b>tiles</b> are the headline numbers. The strip down the left edge of each is green for good, yellow for attention,
+red for a problem and grey for nothing to report.</p>
+<table>
+  <tr><th>Tile</th><th>Shows</th></tr>
+  <tr><td>Signals now</td><td>ETFs with all four conditions met in the last scan, with their tickers.</td></tr>
+  <tr><td>Watches now</td><td>ETFs one condition short of a signal.</td></tr>
+  <tr><td>Alerts today</td><td>Signals, EDGE and WEAK EDGE pattern alerts, and daily-method posts sent to Slack today.</td></tr>
+  <tr><td>Next check</td><td>When the next scan starts.</td></tr>
+  <tr><td>Market data</td><td>Where candles come from, and when the Webull login expires.</td></tr>
+  <tr><td>Errors, last scan</td><td>How many ETFs or timeframes couldn't be read.</td></tr>
+</table>
+
+<h2 id="live">Live tab</h2>
+<p>The top table lists every ETF with a setup in the last scan. The bottom table lists all 30 ETFs.</p>
+<ul>
+  <li><b>▲ / ▼ SIGNAL 4/4 or WATCH 3/4</b> is a bullish or bearish setup with the number of conditions met out of four.</li>
+  <li><b>↑ / ↓ 1/4</b> is which way the current candle leans, with no setup.</li>
+  <li><b>Back-test says</b> gives the scorecard's verdict for that kind of alert on its timeframe.</li>
+  <li><b>Latest breakouts (10 days)</b> is the most recent pattern breakout on that ETF.</li>
+  <li><b>Look at</b> names the leveraged funds for a bullish setup, or the inverse ones for a bearish setup.</li>
+  <li>Signals that ended today stay in the top table in grey.</li>
+</ul>
+<p>Type in <b>Find</b> (<kbd>Ctrl</kbd>+<kbd>F</kbd>) to filter by ticker or name, tick <b>Only ETFs with a setup</b> to hide the rest,
+and click a column heading to sort. Double-click any row to open that ETF's candle chart.</p>
+
+<h2 id="feed">Alert feed tab</h2>
+<img src="img/feed.png" alt="The Alert feed tab">
+<p class="cap">Every message the scanner sent to Slack, newest first.</p>
+<p>Select a row to read the full message underneath. <b>Open chart image</b> shows the picture that went to Slack with it;
+<b>Open live chart</b> opens the ETF's chart as it is now. Use <b>Show</b> to filter by type and <b>Ticker</b> to search.
+A row marked "NOT posted" means Slack rejected the message.</p>
+<p>The feed keeps the last 600 messages. It began recording when the scanner was restarted on 9 November 2026, so earlier posts are only in Slack.</p>
+
+<h2 id="score">Back-test scorecard tab</h2>
+<img src="img/scorecard.png" alt="The Back-test scorecard tab">
+<p class="cap">Every rule the scanner alerts on, and how it did in the back-tests.</p>
+<p>The line at the top counts the rules by verdict. The table opens on the EDGE and WEAK EDGE rules; change <b>Show</b> to
+"Everything" to see the rest, or filter by area and timeframe. The columns:</p>
+<table>
+  <tr><th>Column</th><th>Meaning</th></tr>
+  <tr><td>Cases</td><td>How many times the rule fired in the test.</td></tr>
+  <tr><td>Result in the back-test</td><td>What happened after it fired, in the alert's direction.</td></tr>
+  <tr><td>Compared with</td><td>The yardstick: an average candle, a random entry, all weeks, or simply holding the ETF.</td></tr>
+  <tr><td>Std errors</td><td>How far the result is from the yardstick, measured in units of its own uncertainty. 2 or more is clear of luck.</td></tr>
+  <tr><td>Separate events</td><td>Cases that fired close together count as one. 20 or more are needed.</td></tr>
+</table>
+<p>What the verdicts mean is in <a href="#edge">EDGE, WEAK EDGE, NO EDGE</a>.</p>
+
+<h2 id="health">Health tab</h2>
+<img src="img/health.png" alt="The Health tab">
+<p class="cap">Everything about the scanner's own condition in one place.</p>
+<p>It lists when the scanner last checked, where data comes from, whether Slack and the heartbeat are working, whether the running
+code is up to date, when the back-test table was rebuilt, the log's size, and the full list of errors from the last scan.</p>
+
+<h2 id="settings">Settings</h2>
+<p><b>⚙ Settings</b> decides what gets posted to Slack. The dashboard itself always shows everything. Changes apply from the next
+scan, with no restart.</p>
+<table>
+  <tr><th>Setting</th><th>Default</th><th>Effect</th></tr>
+  <tr><td>Signal alert timeframes</td><td>4 hours, Daily</td><td>Which timeframes can post a signal.</td></tr>
+  <tr><td>Bullish / Bearish</td><td>Bullish only</td><td>Which directions can post a signal.</td></tr>
+  <tr><td>"Signal ended" messages</td><td>On</td><td>Posts when an alerted signal has been gone for two scans.</td></tr>
+  <tr><td>Chart images with alerts</td><td>On</td><td>Attaches a chart. Needs the Slack bot token.</td></tr>
+  <tr><td>Daily long method</td><td>On</td><td>Posts setups, confirmed entries and exits, and the "consider taking profit" note.</td></tr>
+  <tr><td>Pattern, setup and gap alerts</td><td>On</td><td>Posts EDGE and WEAK EDGE alerts with a chart.</td></tr>
+  <tr><td>Also list the ones without an edge</td><td>On</td><td>Posts the grey "No edge" list.</td></tr>
+  <tr><td>Hold the 1h no-edge list for the close</td><td>On</td><td>One message after 16:00. Untick for one every hour.</td></tr>
+  <tr><td>RSI rule</td><td>RSI 7 leads</td><td>How strict "oversold" and "overbought" are. See <a href="#signals">Signals and watches</a>.</td></tr>
+  <tr><td>Morning outlook, Heartbeat</td><td>On</td><td>Switches those messages off.</td></tr>
+</table>
+<p><b>Reset to config.yaml</b> discards your choices and goes back to the file's values. Anything not in this window is changed in
+<code>config.yaml</code>, followed by a Restart.</p>
+
+<h2 id="howto">Common jobs</h2>
+<h3>Start, pause or stop the scanner</h3>
+<p>Press <b>Start</b> or <b>Pause</b> in the dashboard. The scanner also starts by itself when the PC boots, and Windows restarts it if it crashes.</p>
+<h3>Load a change to the code or config.yaml</h3>
+<p>The scanner reads its code and <code>config.yaml</code> only when it starts. After either changes, press <b>Restart</b>. The yellow bar
+reminds you when this is needed. Do not use <code>Stop-ScheduledTask</code> in PowerShell: it stops the wrapper but leaves the scanner running.</p>
+<h3>Renew the Webull login</h3>
+<p>The Market data tile shows when the login expires. Press <b>Connect Webull</b> and approve the OpenAPI login request in the Webull app
+within five minutes. If Webull is down in the meantime, the scanner uses Yahoo Finance and says so in Slack.</p>
+<h3>Read an alert</h3>
+<p>Each alert has the same parts: a headline with the tag, ticker and price; the levels (breakout line, target, stop);
+a <b>Back-test</b> line with that rule's record; and the leveraged funds to look at. Read the tag and the back-test line first.</p>
+<h3>Open a chart</h3>
+<p>Double-click a row in the Live tab, or use the buttons in the Alert feed tab.</p>
+<h3>Change which ETFs are scanned</h3>
+<p>Edit the <code>universe</code> list at the bottom of <code>config.yaml</code>, then press Restart.</p>
+<h3>Refresh the back-tests</h3>
+<p>Each back-test script rebuilds the scorecard when it finishes. These take from a few minutes to half an hour, and are run from the skill folder:</p>
+<pre>.venv\Scripts\python.exe scripts\backtest_patterns.py
+.venv\Scripts\python.exe scripts\backtest_structures.py
+.venv\Scripts\python.exe scripts\backtest_gaps.py
+.venv\Scripts\python.exe scripts\backtest_signals.py
+.venv\Scripts\python.exe scripts\backtest_exits.py</pre>
+<h3>Reinstall or repair</h3>
+<p>Open PowerShell as Administrator in the <code>Quantum-Trading</code> folder and run the installer. It is safe to run again and keeps your saved keys.</p>
+<pre>powershell -ExecutionPolicy Bypass -File .\windows\install.ps1</pre>
+
+<h2 id="trouble">When something is wrong</h2>
+<table>
+  <tr><th>You see</th><th>Likely cause</th><th>What to do</th></tr>
+  <tr><td>#heartbeat is quiet, or the pill says Not running</td><td>The scanner stopped, or the PC was asleep or off.</td><td>Press Start. If it won't start, re-run the installer.</td></tr>
+  <tr><td>Yellow bar: running older code</td><td>Files changed since the scanner started.</td><td>Press Restart now.</td></tr>
+  <tr><td>Market data tile is red</td><td>The Webull login expired or Webull is down.</td><td>Press Connect Webull and approve it in the app.</td></tr>
+  <tr><td>An ETF shows "close jumps … skipped"</td><td>A price jump the scanner couldn't explain as a split.</td><td>It clears once the data feed corrects itself. Ordinary splits are adjusted automatically.</td></tr>
+  <tr><td>Alerts arrive without a chart</td><td>The Slack bot token is missing, or the bot isn't in #etf-scanner.</td><td>Save the token in <code>slack_bot_token.txt</code> and send <code>/invite @etf_scanner</code> in the channel.</td></tr>
+  <tr><td>No alerts all day</td><td>Often correct: signals on 4h and daily are rare.</td><td>Check the Live tab for watches and the Alert feed for the no-edge list.</td></tr>
+  <tr><td>The Alert feed is empty</td><td>Nothing has been posted since the feed began.</td><td>Nothing. It fills as messages go out.</td></tr>
+</table>
+
+<h2 id="candles">Data and candles</h2>
+<ul>
+  <li><b>Source.</b> Candles come from Webull's OpenAPI. If Webull fails, the scan uses Yahoo Finance and posts a one-time notice.</li>
+  <li><b>Signals and watches</b> use extended-hours candles, 04:00 to 20:00, including the candle that is still forming. An alert can therefore
+      appear mid-candle and disappear again before the candle closes.</li>
+  <li><b>Patterns, setups and gaps</b> use regular-hours candles only, and only once they have closed. The 4h candles run 09:30 to 13:30 and 13:30 to 16:00.</li>
+  <li><b>Splits.</b> When a feed leaves older candles unadjusted after a split, the scanner rescales them. Any other jump of more than 40% between two candles skips that timeframe.</li>
+  <li><b>No overnight session.</b> Webull's night-trading quotes are not subscribed, so nothing is seen between 20:00 and 04:00 or on weekends.</li>
+</ul>
+<div class="box warn"><b>A known gap.</b> The back-tests for signals and for the daily method used closed, regular-hours candles. The live
+scanner uses extended-hours, still-forming candles for those two. Live alerts are therefore not exactly what was tested.</div>
+
+<h2 id="signals">Signals and watches</h2>
+<p>Each ETF is checked on four timeframes against four conditions. For a <b>bullish</b> setup:</p>
+<table>
+  <tr><th>Condition</th><th>Bullish means</th><th>Indicator settings</th></tr>
+  <tr><td>RSI</td><td>RSI 7 below 30, with RSI 14 below 40 (the "RSI 7 leads" rule)</td><td>RSI 7 and RSI 14</td></tr>
+  <tr><td>StochRSI</td><td>Both K and D below 30</td><td>3, 3, 14, 14</td></tr>
+  <tr><td>MACD</td><td>About to cross up (closing on zero for two candles and due to reach it within two more), or crossed within the last candle</td><td>8, 21, 5</td></tr>
+  <tr><td>Bollinger Bands</td><td>The candle's low pierced the lower band</td><td>20, 2</td></tr>
+</table>
+<p>A bearish setup is the mirror: RSI 7 above 70 with RSI 14 above 60, StochRSI above 70, MACD about to cross down, and the high through the upper band.</p>
+<ul>
+  <li><b>SIGNAL</b> = all four conditions met. <b>WATCH</b> = three of four.</li>
+  <li>Only <b>new bullish SIGNALs on 4h or daily</b> post to Slack by default. Everything else shows in the dashboard.</li>
+  <li>An alert is "new" once. If it flickers out and back within an hour it is not posted again.</li>
+  <li>A <b>signal ended</b> message posts when an alerted signal has been gone for two scans in a row.</li>
+</ul>
+
+<h2 id="patterns">Patterns, setups and gaps</h2>
+<p>When a regular-hours candle closes on 1h, 4h or daily, the scanner looks for:</p>
+<ul>
+  <li><b>Chart patterns:</b> ranges, flags, pennants, triangles, rising and falling wedges, rising and falling channels, double bottoms and tops.
+      The alert is the candle that <b>closes</b> beyond the pattern's line, and it gives the line's price and a pattern target.</li>
+  <li><b>Setups:</b> a higher-low retest (long), a lower-high retest (short), and the three legs of a head-and-shoulders top or bottom.
+      Each gives an entry at the close, a target and a stop.</li>
+  <li><b>Gaps:</b> a new daily gap of 0.5% or more. A gap down counts as bullish, because the idea is the gap filling.</li>
+</ul>
+<p>Each alert also names the nearest unfilled gap in its direction as a possible target. Bearish alerts add a weekly RSI note.</p>
+<p>EDGE and WEAK EDGE alerts each get their own message with a chart that draws the pattern's lines, target and stop.
+Everything else goes into one grey <b>No edge</b> message, grouped by type. The 1h ones wait for a single message after 16:00.</p>
+<p>The first time the scanner sees an ETF on a timeframe it only records a starting point, so old breakouts aren't posted as new.</p>
+
+<h2 id="weekly">Weekly channels and wedges</h2>
+<p>After Friday's close the scanner draws each ETF's long-term channel and wedge on weekly candles, using the last seven years,
+and sorts the ETF by where <b>Friday's close</b> sat: above the channel, in its top quarter, middle or bottom quarter, below it,
+or inside or outside a wedge.</p>
+<p>The digest lists every group with what happened over the <b>next 3 weeks</b> after past weeks that closed in the same place,
+beside the figure for all weeks. Each ETF in an EDGE or WEAK EDGE group also gets its own post with a three-year weekly chart.</p>
+<p>Only the Friday close counts. A week that dipped below a line midweek and closed back inside is not "below the channel".</p>
+
+<h2 id="method">Daily long method</h2>
+<p>A separate, longer-hold routine with four kinds of post:</p>
+<ol class="steps">
+  <li><b>Daily long setup.</b> On the last finished daily candle: MACD about to cross up or just crossed, RSI 7 crossed above RSI 14,
+      StochRSI K crossed above D, and oversold within the last 3 days.</li>
+  <li><b>Entry confirmed.</b> Within 3 trading days: a finished 4h candle where StochRSI K crosses above D while the 1h RSI 7 is above RSI 14.</li>
+  <li><b>Consider taking profit.</b> The daily StochRSI K crosses below D after the daily was overbought.</li>
+  <li><b>Exit.</b> The daily MACD crosses back down. "Setup failed" posts if the MACD never crossed up within 5 days, and there is a time limit of 40 days.</li>
+</ol>
+<p>A <b>back-test warning</b> is added when a bullish pattern breakout came in the week before: those trades did worse in every variant tested.</p>
+
+<h2 id="other">Outlook, heartbeat, 20 MA moves</h2>
+<h3>Morning outlook</h3>
+<p>Every weekday at 08:00 one message rates broad-market pullback risk from four warning signs on SPY, QQQ, IWM and DIA:
+two or more indexes below their 10-month average, VIX stress, credit tightening (HYG against IEF), and every index bearish on the weekly.
+None or one sign is <b>LOW</b>, two is <b>ELEVATED</b>, three or four is <b>HIGH</b>. It also flags a possible bottom when a monthly oversold reading is confirmed on the weekly.</p>
+<h3>Heartbeat</h3>
+<p>A short "still alive" message to #heartbeat every 30 minutes, on the hour and half hour, day and night.</p>
+<h3>20 MA moves</h3>
+<p>After each new signal the scanner follows price on that timeframe until it reaches the 20-period average (the middle Bollinger band)
+or 20 candles pass. The <b>20 MA moves</b> window shows how often it got there and how far it went against you first.</p>
+
+<h2 id="edge">EDGE, WEAK EDGE, NO EDGE</h2>
+<p>Every alert carries a tag that says what the back-tests found for that rule. The back-tests replay 2022 to 2026 one candle at a time,
+so a rule is only ever judged on what was known at that moment.</p>
+<table>
+  <tr><th>Tag</th><th>Meaning</th></tr>
+  <tr><td><span class="tag t-edge">✔ EDGE</span></td><td>It beat its yardstick in both halves of the test, <b>and</b> the margin is clear of luck:
+      at least 2 standard errors over at least 20 separate events.</td></tr>
+  <tr><td><span class="tag t-weak">◐ WEAK EDGE</span></td><td>It beat its yardstick, but the margin could still be luck. Treat it as a lean, not a finding.</td></tr>
+  <tr><td><span class="tag t-none">○ NO EDGE</span></td><td>It did no better than its yardstick.</td></tr>
+  <tr><td><span class="tag t-worse">▼ Worse than average</span></td><td>It did clearly worse than its yardstick.</td></tr>
+  <tr><td><span class="tag t-none">… Too few to tell</span></td><td>Fewer than 50 cases in the test.</td></tr>
+</table>
+<h3>Why "separate events" matters</h3>
+<p>When the whole market sells off, twenty ETFs can break the same kind of pattern in the same week and all bounce together.
+That looks like twenty wins but is one event. The scanner counts alerts in the same day, week or month as one,
+depending on how long the outcome takes to play out.</p>
+<h3>Where things stood on 9 November 2026</h3>
+<p>Of 142 rules, 1 was EDGE, 10 were WEAK EDGE, 4 were worse than average, 110 had no edge and 17 had too few cases.</p>
+<table>
+  <tr><th>Rule</th><th>Result</th><th>Yardstick</th><th>Verdict</th></tr>
+  <tr><td>Daily gap down of more than 2% fills within 20 days</td><td>69%</td><td>54% for a random day</td><td><span class="tag t-edge">✔ EDGE</span></td></tr>
+  <tr><td>4h falling wedge breakout</td><td>+0.64% after 5 candles</td><td>+0.17% average candle</td><td><span class="tag t-weak">◐ WEAK EDGE</span></td></tr>
+  <tr><td>4h falling channel breakout</td><td>+0.40% after 5 candles</td><td>+0.17% average candle</td><td><span class="tag t-weak">◐ WEAK EDGE</span></td></tr>
+  <tr><td>Daily bullish WATCH</td><td>+0.73% after 5 candles</td><td>+0.27% average candle</td><td><span class="tag t-weak">◐ WEAK EDGE</span></td></tr>
+  <tr><td>Daily long method</td><td>+1.77% a trade over 19 days</td><td>+0.73% for holding the ETF as long</td><td><span class="tag t-weak">◐ WEAK EDGE</span></td></tr>
+  <tr><td>Friday close below, or above, a rising channel</td><td>+1.7% over 3 weeks</td><td>+0.7% for all weeks</td><td><span class="tag t-weak">◐ WEAK EDGE</span></td></tr>
+</table>
+<p>Bullish SIGNALs on 4h and daily fired only 5 times in the test, so they can't be judged either way.
+The Back-test scorecard tab always has the current numbers.</p>
+<div class="box"><b>How to read all this.</b> All moves are on the plain ETF, in the alert's direction, and leave out trading costs.
+A leveraged fund moves two or three times as far in both directions. Win rates are close to 50% throughout; where a rule did well,
+it was because winners were larger than losers.</div>
+
+<h2 id="slack">Slack messages at a glance</h2>
+<table>
+  <tr><th>Message starts with</th><th>What it is</th><th>Chart</th></tr>
+  <tr><td>📈 New BULLISH SIGNAL</td><td>All four conditions met on 4h or daily, with a table of every timeframe and a back-test line</td><td>Yes</td></tr>
+  <tr><td>✖ … SIGNAL ended</td><td>An alerted signal has gone</td><td>No</td></tr>
+  <tr><td>✅ EDGE · …</td><td>A pattern, setup or gap whose rule is clear of luck</td><td>Yes</td></tr>
+  <tr><td>🟡 WEAK EDGE · …</td><td>A pattern, setup or gap whose rule beat its yardstick, but not clearly</td><td>Yes</td></tr>
+  <tr><td>⚪ No edge in the back-test</td><td>The grouped list of everything else</td><td>No</td></tr>
+  <tr><td>📅 Weekly channels and wedges</td><td>The weekly digest, followed by one post per flagged ETF</td><td>On the per-ETF posts</td></tr>
+  <tr><td>Daily long setup / Entry confirmed / Exit</td><td>The daily long method</td><td>Yes</td></tr>
+  <tr><td>Morning market outlook</td><td>Pullback risk for the day</td><td>When risk isn't LOW</td></tr>
+  <tr><td>ETF scanner started / stopped / paused</td><td>Status messages, including data outages</td><td>No</td></tr>
+  <tr><td>ETF scanner alive (in #heartbeat)</td><td>The 30-minute heartbeat</td><td>No</td></tr>
+</table>
+
+<h2 id="etfs">The 30 ETFs</h2>
+<p>The scanner reads the plain ETF in the first column and suggests the funds beside it. Check leverage with your broker: issuers
+sometimes change, close or reverse-split these funds.</p>
+<table>
+  <tr><th>Scanned</th><th>What it tracks</th><th>Leveraged (bullish)</th><th>Inverse leveraged (bearish)</th></tr>
+  <tr><td>SPY</td><td>S&amp;P 500</td><td>SPXL 3x, UPRO 3x, SSO 2x</td><td>SPXS 3x, SPXU 3x, SDS 2x</td></tr>
+  <tr><td>QQQ</td><td>Nasdaq-100</td><td>TQQQ 3x, QLD 2x</td><td>SQQQ 3x, QID 2x</td></tr>
+  <tr><td>IWM</td><td>Russell 2000</td><td>TNA 3x, UWM 2x</td><td>TZA 3x, TWM 2x</td></tr>
+  <tr><td>DIA</td><td>Dow 30</td><td>UDOW 3x, DDM 2x</td><td>SDOW 3x, DXD 2x</td></tr>
+  <tr><td>SOXX</td><td>Semiconductors</td><td>SOXL 3x</td><td>SOXS 3x</td></tr>
+  <tr><td>XLK</td><td>Technology</td><td>TECL 3x, ROM 2x</td><td>TECS 3x</td></tr>
+  <tr><td>XLF</td><td>Financials</td><td>FAS 3x, UYG 2x</td><td>FAZ 3x, SKF 2x</td></tr>
+  <tr><td>KRE</td><td>Regional banks</td><td>DPST 3x</td><td>none</td></tr>
+  <tr><td>XLE</td><td>Energy</td><td>ERX 2x, DIG 2x</td><td>ERY 2x, DUG 2x</td></tr>
+  <tr><td>XOP</td><td>Oil and gas exploration</td><td>GUSH 2x</td><td>DRIP 2x</td></tr>
+  <tr><td>XBI</td><td>Biotech</td><td>LABU 3x</td><td>LABD 3x</td></tr>
+  <tr><td>XLV</td><td>Health care</td><td>CURE 3x, RXL 2x</td><td>none</td></tr>
+  <tr><td>XLI</td><td>Industrials</td><td>DUSL 3x</td><td>none</td></tr>
+  <tr><td>XLU</td><td>Utilities</td><td>UTSL 3x</td><td>none</td></tr>
+  <tr><td>XLY</td><td>Consumer discretionary</td><td>WANT 3x</td><td>none</td></tr>
+  <tr><td>XRT</td><td>Retail</td><td>RETL 3x</td><td>none</td></tr>
+  <tr><td>ITB</td><td>Homebuilders</td><td>NAIL 3x</td><td>none</td></tr>
+  <tr><td>IYR</td><td>Real estate</td><td>URE 2x</td><td>SRS 2x</td></tr>
+  <tr><td>XLRE</td><td>Real estate select</td><td>DRN 3x</td><td>DRV 3x</td></tr>
+  <tr><td>TLT</td><td>20+ year Treasuries</td><td>TMF 3x, UBT 2x</td><td>TMV 3x, TBT 2x</td></tr>
+  <tr><td>GLD</td><td>Gold</td><td>UGL 2x</td><td>GLL 2x</td></tr>
+  <tr><td>GDX</td><td>Gold miners</td><td>NUGT 2x</td><td>DUST 2x</td></tr>
+  <tr><td>GDXJ</td><td>Junior gold miners</td><td>JNUG 2x</td><td>JDST 2x</td></tr>
+  <tr><td>SLV</td><td>Silver</td><td>AGQ 2x</td><td>ZSL 2x</td></tr>
+  <tr><td>USO</td><td>Crude oil</td><td>UCO 2x</td><td>SCO 2x</td></tr>
+  <tr><td>UNG</td><td>Natural gas</td><td>BOIL 2x</td><td>KOLD 2x</td></tr>
+  <tr><td>FXI</td><td>China large-cap</td><td>YINN 3x</td><td>YANG 3x</td></tr>
+  <tr><td>EEM</td><td>Emerging markets</td><td>EDC 3x</td><td>EDZ 3x</td></tr>
+  <tr><td>EWZ</td><td>Brazil</td><td>BRZU 2x</td><td>none</td></tr>
+  <tr><td>INDA</td><td>India</td><td>INDL 2x</td><td>none</td></tr>
+</table>
+
+<h2 id="files">Files and upkeep</h2>
+<p>Everything lives in <code>Quantum-Trading\.claude\skills\etf-signal-scanner</code>.</p>
+<table>
+  <tr><th>File or folder</th><th>What it is</th></tr>
+  <tr><td><code>config.yaml</code></td><td>Every setting: timeframes, rule thresholds, Slack channels, the ETF list. Restart after editing.</td></tr>
+  <tr><td><code>backtest_edges.json</code></td><td>The scorecard the tags come from. Rebuilt by each back-test.</td></tr>
+  <tr><td><code>scripts\</code></td><td>The scanner (<code>scan.py</code>), the dashboard (<code>dashboard.py</code>) and the back-tests.</td></tr>
+  <tr><td><code>state\</code></td><td>What the scanner remembers between scans, the alert feed, your Settings choices and chart images.</td></tr>
+  <tr><td><code>logs\scanner.log</code></td><td>The scanner's log. Moved aside past 5 MB at each start, once the installer has been re-run.</td></tr>
+  <tr><td><code>slack_webhook_url.txt</code>, <code>slack_bot_token.txt</code>, <code>slack_heartbeat_webhook_url.txt</code>, <code>webull_credentials.yaml</code></td>
+      <td>Your keys. Git ignores them. Never paste them into a chat or a message.</td></tr>
+  <tr><td><code>tests\</code></td><td>Automated checks of the scanner's logic.</td></tr>
+  <tr><td><code>docs\guide.html</code></td><td>This page.</td></tr>
+</table>
+<p>Two checks are worth running after any change to the code:</p>
+<pre>.venv\Scripts\python.exe -m pytest tests -q
+.venv\Scripts\python.exe scripts\replay_check.py</pre>
+<p>The first should end with every test passing. The second should end with "No look-ahead found", which confirms the pattern
+detection never uses a candle before it has closed.</p>
+
+<footer>Screening tool only. Nothing here is financial advice, and the scanner never places trades.</footer>
+</main>
+</div>
+</body>
+</html>

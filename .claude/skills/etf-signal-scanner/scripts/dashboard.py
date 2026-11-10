@@ -492,6 +492,9 @@ WINDOW_FILE = SKILL_DIR / "state" / "dashboard_window.json"
 FEED_FILE = SKILL_DIR / "state" / "alert_feed.jsonl"
 EDGES_FILE = SKILL_DIR / "backtest_edges.json"
 PATTERN_STATE_FILE = SKILL_DIR / "state" / "pattern_alerts.json"
+GUIDE_FILE = SKILL_DIR / "docs" / "guide.html"
+SCANNER_MODULES = ("scan", "pattern_alerts", "edges", "daily_method", "market_outlook", "ma_moves", "snapshot",
+                   "patterns", "setups", "gaps", "trendlines", "webull_source")
 
 EMOJI = {":white_check_mark:": "✔", ":large_yellow_circle:": "◐", ":white_circle:": "○", ":arrow_up_small:": "▲",
          ":arrow_down_small:": "▼", ":calendar:": "▦", ":warning:": "⚠", ":chart_with_upwards_trend:": "▲",
@@ -531,9 +534,10 @@ def load_feed() -> list[dict]:
 
 
 def code_changed_at() -> dt.datetime | None:
-    """When the scanner's code or config.yaml last changed on disk."""
+    """When the code the scanner loads (not the dashboard or the back-tests) or config.yaml last
+    changed on disk."""
     newest = 0.0
-    for p in [*(SKILL_DIR / "scripts").glob("*.py"), CONFIG_FILE]:
+    for p in [*(SKILL_DIR / "scripts" / f"{m}.py" for m in SCANNER_MODULES), CONFIG_FILE]:
         try:
             newest = max(newest, p.stat().st_mtime)
         except OSError:
@@ -714,6 +718,7 @@ class Dashboard(tk.Tk):
         self._build()
         self.protocol("WM_DELETE_WINDOW", self._close)
         self.bind("<F5>", lambda e: self.scan_now())
+        self.bind("<F1>", lambda e: self.open_guide())
         self.bind("<Control-f>", lambda e: self.search_box.focus_set())
         self.refresh()
 
@@ -762,6 +767,8 @@ class Dashboard(tk.Tk):
     def _build(self):
         head = tk.Frame(self, bg=HEAD_BG, padx=18, pady=12)
         head.pack(fill="x")
+        right = tk.Frame(head, bg=HEAD_BG)          # packed first, so the buttons never get squeezed out
+        right.pack(side="right", anchor="n")
         left = tk.Frame(head, bg=HEAD_BG)
         left.pack(side="left", fill="x", expand=True)
         line = tk.Frame(left, bg=HEAD_BG)
@@ -769,11 +776,10 @@ class Dashboard(tk.Tk):
         tk.Label(line, text="ETF Signal Scanner", bg=HEAD_BG, fg="white", font=(FONT, 16, "bold")).pack(side="left")
         self.pill = tk.Label(line, text="  ●  Loading…  ", bg=IDLE, fg="white", font=(FONT, 10, "bold"), padx=6, pady=3)
         self.pill.pack(side="left", padx=(14, 0))
-        self.status_sub = tk.Label(left, text="", bg=HEAD_BG, fg=HEAD_MUTED, font=(FONT, 10), anchor="w", justify="left")
+        self.status_sub = tk.Label(left, text="", bg=HEAD_BG, fg=HEAD_MUTED, font=(FONT, 10), anchor="w", justify="left",
+                                   wraplength=620)
         self.status_sub.pack(anchor="w", pady=(5, 0))
 
-        right = tk.Frame(head, bg=HEAD_BG)
-        right.pack(side="right")
         main = tk.Frame(right, bg=HEAD_BG)
         main.pack(anchor="e")
         self.btn_start = ttk.Button(main, text="▶  Start", style="Primary.TButton", command=self.start)
@@ -792,7 +798,9 @@ class Dashboard(tk.Tk):
         self.btn_moves = ttk.Button(tools, text="20 MA moves", style="Head.TButton", command=self.open_moves)
         self.btn_webull = ttk.Button(tools, text="Connect Webull", style="Head.TButton", command=self.connect_webull)
         self.btn_log = ttk.Button(tools, text="Open log", style="Head.TButton", command=self.open_log)
-        for b, tip in ((self.btn_settings, "Choose what gets posted to Slack."),
+        self.btn_guide = ttk.Button(tools, text="?  Guide", style="Head.TButton", command=self.open_guide)
+        for b, tip in ((self.btn_guide, "How to use the scanner and how everything works (F1)."),
+                       (self.btn_settings, "Choose what gets posted to Slack."),
                        (self.btn_moves, "How far price moved back to the 20 MA after each SIGNAL."),
                        (self.btn_webull, "Renew the Webull data login (approve it in the Webull app)."),
                        (self.btn_log, "Open the scanner's log file.")):
@@ -1196,6 +1204,14 @@ class Dashboard(tk.Tk):
         self.info["20 MA moves"].configure(text=moves_summary_text(ma_moves.load()))
         if self.moves_win is not None and self.moves_win.winfo_exists():
             self.moves_win.fill()
+
+    def open_guide(self):
+        """The how-to and how-it-works guide, in the default browser."""
+        if not GUIDE_FILE.exists():
+            messagebox.showinfo("ETF Scanner", f"The guide isn't at {GUIDE_FILE}")
+            return
+        import webbrowser
+        webbrowser.open(GUIDE_FILE.as_uri())
 
     def open_log(self):
         if not LOG_FILE.exists():
