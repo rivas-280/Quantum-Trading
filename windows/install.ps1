@@ -191,7 +191,11 @@ if ($ans -ne "n") {
 # ------------------------------------------------------------------ 6. scheduled task
 Step 6 "Registering the scheduled task '$TaskName'"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
-$cmdLine  = "`"$Py`" -u `"$Script`" --loop --post-slack >> `"$Log`" 2>&1"
+# Each time the scanner starts (boot, crash, or the dashboard's Restart) the log is first
+# moved to scanner.log.1 if it has passed 5 MB, so it can't grow without limit. It can't
+# be trimmed while the scanner runs: cmd holds it open.
+$rotate   = "(for %F in (`"$Log`") do @if %~zF GTR 5242880 move /y `"$Log`" `"$Log.1`" >nul)"
+$cmdLine  = "$rotate & `"$Py`" -u `"$Script`" --loop --post-slack >> `"$Log`" 2>&1"
 $action   = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$cmdLine`"" -WorkingDirectory $Repo
 $triggers = @(
     (New-ScheduledTaskTrigger -AtStartup),

@@ -9,7 +9,7 @@ a random entry in the same ETF and timeframe with the same % distances
 (the 'random' columns): does the pattern beat chance?
 Part B -- every week of the last 4 years: the best weekly channel and wedge from
 the 7 years before (no look-ahead), where the close sat in the channel, and the
-ETF's move over the next 4 / 8 / 13 weeks.
+ETF's move over the next 3 / 4 / 8 / 13 weeks.
 Part C -- the daily long method's trades (logs/backtest_exits/trades.csv from
 backtest_exits.py), split by the setups above in the week before entry and by the
 weekly channel position.
@@ -84,7 +84,7 @@ def run_ticker(args):
                "ch_where": ch[0]["where"] if ch else np.nan,
                "ch_slope": ("up" if ch[0]["upper"][0] > 0 else "down") if ch else "",
                "wedge": wd[0]["kind"] if wd else "", "wedge_where": wd[0]["where"] if wd else np.nan}
-        for k in (4, 8, 13):
+        for k in (3, 4, 8, 13):
             row[f"fwd{k}"] = (cw[t + k] / cw[t] - 1) * 100 if t + k < len(cw) else np.nan
         weeks.append(row)
     return trades, weeks, []

@@ -77,6 +77,7 @@ def settings(cfg: dict) -> dict:
             "directions": list(p.get("directions") or ["bull", "bear"]), "no_edge": bool(p.get("no_edge", True)),
             "setups": bool(p.get("setups", True)), "gaps": bool(p.get("gaps", True)),
             "weekly": bool(p.get("weekly", True)), "charts": bool(p.get("charts", True)),
+            "hold_1h": bool(p.get("no_edge_1h_at_close", True)),
             "max_late": int(p.get("max_late_candles", 2)), "chart_bars": int(p.get("chart_bars", 90))}
 
 
@@ -88,7 +89,7 @@ def load(path: Path | None = None) -> dict:
         data = {}
     return {"seen": dict(data.get("seen") or {}), "slots": dict(data.get("slots") or {}),
             "posted": list(data.get("posted") or []), "recent": dict(data.get("recent") or {}),
-            "weekly": dict(data.get("weekly") or {})}
+            "weekly": dict(data.get("weekly") or {}), "held": list(data.get("held") or [])}
 
 
 def save(store: dict, path: Path | None = None) -> None:
@@ -194,9 +195,22 @@ def _when(ts: pd.Timestamp, tf: str) -> str:
         f"{tf} candle closed {candle_close(ts, tf):%a %b %d %H:%M} ET"
 
 
+BADGES = {"edge": ":white_check_mark:", "weak": ":large_yellow_circle:"}
+
+
+def strength(s: dict | None) -> str:
+    """How clear of luck a back-test result is (edges.py: alerts close together count as one event)."""
+    if not s or s.get("z") is None or s.get("verdict") not in ("edge", "weak"):
+        return ""
+    what = f"{abs(s['z']):.1f} standard errors over {s['events']} separate events"
+    return (f"; clear of luck ({what})" if s["verdict"] == "edge" else
+            f"; the margin could still be luck ({what}; EDGE needs {edges.Z_EDGE:g}+ over {edges.MIN_EVENTS}+)")
+
+
 def verdict_tag(v: str | None) -> tuple[bool, str]:
-    """(edge?, short tag)"""
-    return {"edge": (True, "EDGE"), "worse": (False, "NO EDGE (worse than average)"),
+    """(gets its own post?, short tag). EDGE = beat the comparison and clear of luck; WEAK EDGE = beat
+    it, but the margin could still be luck."""
+    return {"edge": (True, "EDGE"), "weak": (True, "WEAK EDGE"), "worse": (False, "NO EDGE (worse than average)"),
             "none": (False, "NO EDGE"), "few": (False, "NO EDGE (too few in the back-test to tell)")}.get(
         v, (False, "NOT BACK-TESTED"))
 
@@ -210,7 +224,7 @@ def pattern_backtest(tf: str, kind: str, d: str) -> tuple[str | None, str]:
            f"an average candle, {s['win5']:.0%} went its way")
     if s.get("half1") is not None:
         txt += f"; {sg * s['half1']:+.2f}% / {sg * s['half2']:+.2f}% in the two halves of the test"
-    return s["verdict"], txt
+    return s["verdict"], txt + strength(s)
 
 
 def setup_backtest(tf: str, kind: str, leg: str, direction: str) -> tuple[str | None, str]:
@@ -221,7 +235,7 @@ def setup_backtest(tf: str, kind: str, leg: str, direction: str) -> tuple[str | 
            f"{s['random']:+.2f}% for random entries with the same target / stop")
     if s.get("edge1") is not None:
         txt += f"; beat random by {s['edge1']:+.2f} / {s['edge2']:+.2f} points in the two halves"
-    return s["verdict"], txt
+    return s["verdict"], txt + strength(s)
 
 
 def _prob_line(s: dict | None, what: str) -> str:
@@ -229,7 +243,7 @@ def _prob_line(s: dict | None, what: str) -> str:
         return f"{what}: not in the back-test"
     edge, tag = verdict_tag(s["verdict"])
     word = ("more" if s["more"] else "less") + " likely" if edge else ""
-    return f"{what} {s['hit']:.0%} vs {s['random']:.0%} random ({s['n']}) — {tag}{(': ' + word) if word else ''}"
+    return f"{what} {s['hit']:.0%} vs {s['random']:.0%} random ({s['n']}) — {tag}{(': ' + word) if word else ''}{strength(s)}"
 
 
 def _day(ts: pd.Timestamp, index: pd.DatetimeIndex) -> pd.Timestamp:
@@ -335,7 +349,7 @@ def rate(item: dict) -> tuple[str | None, str]:
     return s["verdict"], (f"{s['n']} gaps {item['kind'][4:]} of {bucket}: filled within 20 days {s['hit']:.0%} vs "
                           f"{s['random']:.0%} for a random day aiming the same % away"
                           + ("" if verdict_tag(s["verdict"])[0] is False else
-                             f" ({'more' if s['more'] else 'less'} likely)"))
+                             f" ({'more' if s['more'] else 'less'} likely)") + strength(s))
 
 
 def title(item: dict) -> str:
@@ -380,11 +394,12 @@ def chart_overlay(item: dict, df: pd.DataFrame) -> dict:
     return ov
 
 
-def edge_message(item: dict, meta: dict, bt: str, gap_lines: list[str]) -> str:
+def edge_message(item: dict, meta: dict, bt: str, gap_lines: list[str], verdict: str = "edge") -> str:
     bull = item["direction"] == "bull"
     info = meta.get(item["ticker"], {})
     funds = info.get("funds_bull" if bull else "funds_bear", "")
-    head = (f":white_check_mark: **EDGE · {item['tf']} {title(item)}: {item['ticker']}** ({info.get('name', item['ticker'])}) · "
+    head = (f"{BADGES.get(verdict, BADGES['edge'])} **{verdict_tag(verdict)[1]} · {item['tf']} {title(item)}: "
+            f"{item['ticker']}** ({info.get('name', item['ticker'])}) · "
             f"${_p(item['price'])} · {_when(item['time'], item['tf'])}")
     return "\n".join([head, detail(item), f"Back-test: {bt}.", *gap_lines,
                       *([f"{'Leveraged' if bull else 'Inverse leveraged'}: **{funds}**"] if funds else []), DISCLAIMER])
@@ -399,31 +414,56 @@ def group_name(item: dict) -> str:
 FAMILY_ORDER = {"pattern": 0, "setup": 1, "gap": 2}
 
 
-def no_edge_lines(entries: list[tuple]) -> list[str]:
-    """[(item, verdict, back-test text, gap lines)] -> two lines per type (timeframe + pattern / setup /
-    gap size): the ETFs, then the back-test result they share."""
+def no_edge_row(it: dict, verdict: str | None, bt: str, gl: list[str]) -> dict:
+    """A no-edge alert as plain values (it can wait in the saved state for the 1h end-of-day message)."""
+    return {"tf": it["tf"], "family": it["family"], "group": group_name(it), "direction": it["direction"],
+            "ticker": it["ticker"], "time": pd.Timestamp(it["time"]).isoformat(), "price": float(it["price"]),
+            "size": float(it["size"]) if it["family"] == "gap" else None, "title": title(it), "detail": detail(it),
+            "tag": verdict_tag(verdict)[1], "bt": bt, "extra": gl[0] if gl and it["family"] == "pattern" else ""}
+
+
+def no_edge_lines(rows: list[dict]) -> list[str]:
+    """no_edge_row()s -> two lines per type (timeframe + pattern / setup / gap size): the ETFs, then
+    the back-test result they share."""
     import scan
     tf_rank = {tf: k for k, tf in enumerate(scan.TIMEFRAMES)}
-    groups: dict[tuple, list[tuple]] = {}
-    for e in entries:
-        it = e[0]
-        key = (tf_rank.get(it["tf"], 99), FAMILY_ORDER[it["family"]], group_name(it), it["direction"])
-        groups.setdefault(key, []).append(e)
+    groups: dict[tuple, list[dict]] = {}
+    for r in rows:
+        groups.setdefault((tf_rank.get(r["tf"], 99), FAMILY_ORDER[r["family"]], r["group"], r["direction"]), []).append(r)
     lines = []
     for key in sorted(groups):
-        g = sorted(groups[key], key=lambda e: (e[0]["ticker"], e[0]["time"]))
-        it, verdict, bt, gl = g[0]
-        _, tag = verdict_tag(verdict)
-        arrow = ":arrow_up_small:" if it["direction"] == "bull" else ":arrow_down_small:"
+        g = sorted(groups[key], key=lambda r: (r["ticker"], r["time"]))
+        r = g[0]
+        arrow = ":arrow_up_small:" if r["direction"] == "bull" else ":arrow_down_small:"
         if len(g) == 1:
-            extra = f" · {gl[0]}" if gl and it["family"] == "pattern" else ""
-            lines.append(f"• {arrow} {it['tf']} {title(it)}: **{it['ticker']}** ${_p(it['price'])} · {detail(it)}{extra}")
+            extra = f" · {r['extra']}" if r["extra"] else ""
+            lines.append(f"• {arrow} {r['tf']} {r['title']}: **{r['ticker']}** ${_p(r['price'])} · {r['detail']}{extra}")
         else:
             names = ", ".join(f"**{x['ticker']}** " + (f"{x['size']:.1f}%" if x["family"] == "gap" else f"${_p(x['price'])}")
-                              for x, *_ in g)
-            lines.append(f"• {arrow} {it['tf']} {group_name(it)} ({len(g)}): {names}")
-        lines.append(f"   _{tag}: {bt}_")
+                              for x in g)
+            lines.append(f"• {arrow} {r['tf']} {r['group']} ({len(g)}): {names}")
+        lines.append(f"   _{r['tag']}: {r['bt']}_")
     return lines
+
+
+def release_held(store: dict, rows: list[dict], o: dict, now: dt.datetime) -> tuple[list[dict], bool]:
+    """1h no-edge alerts wait in store["held"] for the day's last 1h candle (one message a day, not
+    one an hour). Returns (rows to post now, whether a day of 1h ones is among them)."""
+    held = store.setdefault("held", [])
+    if not o["hold_1h"]:
+        store["held"] = []
+        return held + rows, False
+    held += [r for r in rows if r["tf"] == "1h"]
+    rows = [r for r in rows if r["tf"] != "1h"]
+    if not held:
+        return rows, False
+    import scan
+    last = pd.Timestamp(latest_slot(now, "1h"))
+    stale = min(pd.Timestamp(r["time"]) for r in held).date() < last.date()
+    if last.time() == scan.SESSION_CLOSE or stale or "1h" not in o["timeframes"]:
+        store["held"] = []
+        return held + rows, True
+    return rows, False
 
 
 def run(store: dict, cfg: dict, scan_result: dict, frames: dict, now: dt.datetime) -> tuple[list[dict], dict]:
@@ -436,7 +476,7 @@ def run(store: dict, cfg: dict, scan_result: dict, frames: dict, now: dt.datetim
     tfs = [tf for tf in o["timeframes"] if tf in scan.TIMEFRAMES]
     due = {tf: latest_slot(now, tf) for tf in tfs}
     due = {tf: s for tf, s in due.items() if s and store["slots"].get(tf) != s}
-    notes, chart_frames = [], {}
+    notes, chart_frames, no_edge = [], {}, []
     meta = {r["ticker"]: {"name": r.get("name", r["ticker"]),
                           "funds_bull": ", ".join(f"{e['ticker']} ({abs(e['leverage']):g}x)" for e in r.get("trade_bull", [])
                                                   if e.get("leverage") is not None),
@@ -476,7 +516,6 @@ def run(store: dict, cfg: dict, scan_result: dict, frames: dict, now: dt.datetim
         for tf, s in due.items():
             store["slots"][tf] = s
         posted = set(store["posted"])
-        no_edge = []
         for it in sorted(items, key=lambda x: (x["time"], x["ticker"])):
             pkey = "|".join(str(x) for x in (it["ticker"], it["tf"], it["family"], it["kind"], it.get("leg", ""),
                                               it["direction"], it["time"]))
@@ -488,7 +527,7 @@ def run(store: dict, cfg: dict, scan_result: dict, frames: dict, now: dt.datetim
             gl, tgt = gap_context(it, it["daily"], cfg) if it["family"] != "gap" else ([], None)
             if tgt:
                 it["gap"] = {"bottom": float(tgt["bottom"]), "top": float(tgt["top"]), "label": f"{tgt['time']:%b %d}"}
-            edge, _ = verdict_tag(verdict)
+            edge, tag = verdict_tag(verdict)
             if edge:
                 df = it["df"].iloc[:it["i"] + 1]
                 fkey = (it["ticker"], it["tf"], "rth")
@@ -497,28 +536,44 @@ def run(store: dict, cfg: dict, scan_result: dict, frames: dict, now: dt.datetim
                 fill = "" if it["family"] != "gap" else (" · FILL ABOVE" if it["kind"] == "gap_down" else " · FILL BELOW")
                 chart = None if not o["charts"] else {
                     "ticker": it["ticker"], "timeframe": it["tf"], "direction": it["direction"],
-                    "level": f"{title(it).upper()} · EDGE", "headline": f"{title(it).upper()}{fill} · EDGE",
+                    "level": f"{title(it).upper()} · {tag}", "headline": f"{title(it).upper()}{fill} · {tag}",
                     "name": meta[it["ticker"]]["name"],
                     "funds": meta[it["ticker"]]["funds_bull" if it["direction"] == "bull" else "funds_bear"],
                     "frame_key": list(fkey), "upto": it["i"], "overlay": chart_overlay(it, df),
                     "note": "alert candle"}
                 notes.append({"ticker": it["ticker"], "kind": f"{it['family']}:{it['kind']}", "edge": True,
-                              "text": edge_message(it, meta, bt, gl), "chart": chart})
+                              "verdict": verdict, "text": edge_message(it, meta, bt, gl, verdict), "chart": chart})
             else:
-                no_edge.append((it, verdict, bt, gl))
-        if no_edge and o["no_edge"]:
-            tf_list = [tf for tf in scan.TIMEFRAMES if tf in {x[0]["tf"] for x in no_edge}]
-            notes.append({"ticker": "", "kind": "no_edge", "edge": False, "chart": None, "lines": len(no_edge),
-                          "text": "\n".join([
-                f":white_circle: **No edge in the back-test: {len(no_edge)} pattern / setup / gap alert"
-                f"{'s' if len(no_edge) != 1 else ''}** · {' + '.join(tf_list)} candles · {now:%a %b %d %H:%M} ET",
-                *no_edge_lines(no_edge), "",
-                "_These did no better than an average candle (or a random entry) in the 2022-2026 back-test on the "
-                "scanner's ETFs; listed so you can see them. Screening only, not financial advice._"])})
+                no_edge.append(no_edge_row(it, verdict, bt, gl))
+    no_edge, day_1h = release_held(store, no_edge, o, now)
+    if no_edge and o["no_edge"]:
+        tf_list = [tf + (" (all day)" if tf == "1h" and day_1h else "") for tf in scan.TIMEFRAMES
+                   if tf in {r["tf"] for r in no_edge}]
+        notes.append({"ticker": "", "kind": "no_edge", "edge": False, "chart": None, "lines": len(no_edge),
+                      "text": "\n".join([
+            f":white_circle: **No edge in the back-test: {len(no_edge)} pattern / setup / gap alert"
+            f"{'s' if len(no_edge) != 1 else ''}** · {' + '.join(tf_list)} candles · {now:%a %b %d %H:%M} ET",
+            *no_edge_lines(no_edge), "",
+            "_These did no better than an average candle (or a random entry) in the 2022-2026 back-test on the "
+            "scanner's ETFs; listed so you can see them. Screening only, not financial advice._"])})
     if o["weekly"]:
         w = weekly_digest(store, cfg, tickers, now)
         if w:
-            notes.append({"ticker": "", "kind": "weekly", "edge": False, "chart": None, "text": w})
+            text, charts = w
+            notes.append({"ticker": "", "kind": "weekly", "edge": False, "chart": None, "text": text})
+            for c in charts if o["charts"] else []:
+                fkey = (c["ticker"], "1wk", "weekly")
+                chart_frames[fkey] = scan.compute_indicators(c["weeks"], cfg["indicators"])
+                wtag = verdict_tag(c["verdict"])[1]
+                notes.append({"ticker": c["ticker"], "kind": "weekly:" + c["name"], "edge": True, "text": c["text"],
+                              "verdict": c["verdict"],
+                              "chart": {"ticker": c["ticker"], "timeframe": "1wk",
+                                        "direction": "bull" if c["bull"] else "bear",
+                                        "level": f"WEEKLY · {wtag}", "headline": f"WEEKLY · CLOSED {closed_where(c['name']).upper()} · {wtag}",
+                                        "name": meta.get(c["ticker"], {}).get("name", c["ticker"]),
+                                        "funds": meta.get(c["ticker"], {}).get("funds_bull" if c["bull"] else "funds_bear", ""),
+                                        "frame_key": list(fkey), "upto": None, "overlay": c["overlay"], "bars": 156,
+                                        "note": "week ending " + f"{c['weeks'].index[-1]:%b %d}"}})
     return notes, chart_frames
 
 
@@ -534,23 +589,46 @@ def last_friday_close(now: dt.datetime) -> dt.datetime:
         day -= dt.timedelta(days=1)
 
 
-def weekly_state(daily: pd.DataFrame, week_end: dt.date) -> list[str]:
-    """The back-test's weekly groups for the week ending `week_end` (daily candles -> W-FRI weeks)."""
+def weekly_fit(daily: pd.DataFrame, week_end: dt.date) -> dict | None:
+    """The back-test's weekly groups for the week ending `week_end` (daily candles -> W-FRI weeks),
+    with the weekly candles and the fitted channel / wedge (for the chart)."""
     import trendlines as tl
     wk = daily[["open", "high", "low", "close", "volume"]].resample("W-FRI").agg(
         {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}).dropna()
     wk = wk[[d.date() <= week_end for d in wk.index]]
     if len(wk) < 120:
-        return []
+        return None
     part = wk.iloc[-(WEEKS_FIT + 1):]
     ch, wd = tl.channels(part, top=1), tl.wedges(part, top=1)
-    return edges.weekly_group(ch[0]["where"] if ch else None, ("up" if ch[0]["upper"][0] > 0 else "down") if ch else "",
-                              wd[0]["kind"] if wd else "", wd[0]["where"] if wd else None)
+    groups = edges.weekly_group(ch[0]["where"] if ch else None, ("up" if ch[0]["upper"][0] > 0 else "down") if ch else "",
+                                wd[0]["kind"] if wd else "", wd[0]["where"] if wd else None)
+    return {"groups": groups, "weeks": wk, "offset": len(wk) - len(part), "n": len(part),
+            "channel": ch[0] if ch else None, "wedge": wd[0] if wd else None}
+
+
+def weekly_state(daily: pd.DataFrame, week_end: dt.date) -> list[str]:
+    fit = weekly_fit(daily, week_end)
+    return fit["groups"] if fit else []
+
+
+def weekly_overlay(fit: dict, group: str) -> dict:
+    """The wedge (or channel) behind `group` as two lines, in candle indexes of fit["weeks"]."""
+    shape = fit["wedge"] if "wedge" in group else fit["channel"]
+    ov = {"lines": [], "hlines": [], "zones": []}
+    if not shape:
+        return ov
+    a, z, off = int(shape["start"]), fit["n"] - 1, fit["offset"]
+    close = fit["weeks"]["close"].to_numpy(float)[off:]
+    for s, b in (shape["upper"], shape["lower"]):
+        # start where the line first runs near price (a steep line projected back can go below zero)
+        j = next((j for j in range(a, z + 1) if abs(s * j + b - close[j]) <= 0.35 * close[j]), a)
+        ov["lines"].append([j + off, float(s * j + b), z + off, float(s * z + b)])
+    return ov
 
 
 def weekly_digest(store: dict, cfg: dict, tickers: list[str], now: dt.datetime) -> str | None:
     """Once a week, after Friday's close: every ETF's weekly channel / wedge position, grouped,
-    each group flagged by what the next 13 weeks did in the back-test."""
+    each group flagged by what the next 3 weeks did in the back-test (edges.WEEK_HORIZON)."""
     import scan
     week = last_friday_close(now)
     key = week.date().isoformat()
@@ -562,6 +640,7 @@ def weekly_digest(store: dict, cfg: dict, tickers: list[str], now: dt.datetime) 
         return None
     w.update(tried=now.isoformat(timespec="seconds"), tried_for=key)
     groups: dict[str, list[str]] = {}
+    fits: dict[str, dict] = {}
     failed = 0
     for t in tickers:
         try:
@@ -569,29 +648,80 @@ def weekly_digest(store: dict, cfg: dict, tickers: list[str], now: dt.datetime) 
         except Exception:
             failed += 1
             continue
-        for g in weekly_state(d, week.date()):
+        fit = weekly_fit(d, week.date())
+        if not fit:
+            continue
+        fits[t] = fit
+        for g in fit["groups"]:
             groups.setdefault(g, []).append(t)
     if failed > len(tickers) // 2:
         return None                      # Yahoo down: try again in 2 hours
     w["done"] = key
     base = edges.get("weekly", "all weeks")
-    lines = [f":calendar: **Weekly channels and wedges · week ending {week:%a %b %d}**"
-             + (f" · next 13 weeks in the back-test: {base['fwd13']:+.1f}% on average, {base['up13']:.0%} up, "
-                f"over all {base['n']} weeks" if base else "")]
+    lines = [f":calendar: **Weekly channels and wedges · where each ETF closed on {week:%a %b %d}**"
+             + (f"\nBack-test, for comparison: across all {base['n']:,} past weeks, price moved {base['fwd']:+.1f}% "
+                f"on average over the next {base['weeks']} weeks and was higher {base['up']:.0%} of the time." if base else "")]
     rows = []
     for name, _ in edges.WEEKLY_GROUPS:
         if name not in groups:
             continue
         s = edges.get("weekly", name)
-        edge, tag = verdict_tag(s["verdict"] if s else None)
-        stat = f"{s['fwd13']:+.1f}%, {s['up13']:.0%} up ({s['n']} weeks)" if s else "not back-tested"
-        rows.append((not edge, f"• {':white_check_mark: **EDGE**' if edge else ':white_circle: ' + tag} · {name}: "
-                               f"**{', '.join(sorted(groups[name]))}** · next 13 weeks {stat}"))
+        v = s["verdict"] if s else None
+        edge, tag = verdict_tag(v)
+        rows.append(({"edge": 0, "weak": 1}.get(v, 2),
+                     f"• {BADGES[v] + ' **' + tag + '**' if edge else ':white_circle: ' + tag} · "
+                     f"closed {closed_where(name)}: **{', '.join(sorted(groups[name]))}** · "
+                     + (weekly_stat(s) + strength(s) if s else "not back-tested")))
     if not rows:
         return None
     lines += [r for _, r in sorted(rows, key=lambda x: x[0])]
     lines += ["", "_Weekly lines fitted on the last 7 years (trendlines.py). Screening only, not financial advice._"]
-    return "\n".join(lines)
+    return "\n".join(lines), weekly_charts(groups, fits, base, week)
+
+
+WEEKLY_MAX_CHARTS = 12
+
+
+def closed_where(name: str) -> str:
+    """A weekly group as where Friday's close sat: 'below the channel (up channel)' -> 'below a rising channel'."""
+    ch = "a rising channel" if "(up channel)" in name else "a falling channel"
+    return {
+        "below the channel": f"below {ch}", "above the channel": f"above {ch}",
+        "channel bottom quarter": f"in the bottom quarter of {ch}", "channel middle": f"in the middle of {ch}",
+        "channel top quarter": f"in the top quarter of {ch}",
+        "in a rising wedge": "inside a rising wedge", "broke below a rising wedge": "below a rising wedge",
+        "in a falling wedge": "inside a falling wedge", "broke above a falling wedge": "above a falling wedge",
+    }.get(name.split(" (")[0], name)
+
+
+def weekly_stat(s: dict) -> str:
+    return (f"after the {s['n']:,} past weeks that closed there, price moved {s['fwd']:+.1f}% on average "
+            f"over the next {s['weeks']} weeks and was higher {s['up']:.0%} of the time")
+
+
+def weekly_charts(groups: dict, fits: dict, base: dict | None, week: dt.datetime) -> list[dict]:
+    """One chart note per ETF in an EDGE weekly group (an ETF in two EDGE groups gets one note listing
+    both, charted with the first): weekly candles with the wedge / channel lines."""
+    per: dict[str, list[tuple[str, dict]]] = {}
+    for name, _ in edges.WEEKLY_GROUPS:
+        s = edges.get("weekly", name)
+        if name in groups and s and verdict_tag(s["verdict"])[0]:
+            for t in groups[name]:
+                per.setdefault(t, []).append((name, s))
+    out = []
+    vs = (f" (all weeks: {base['fwd']:+.1f}%, higher {base['up']:.0%} of the time)" if base else "")
+    for t in sorted(per)[:WEEKLY_MAX_CHARTS]:
+        per[t].sort(key=lambda x: x[1]["verdict"] != "edge")          # the strongest first: it's charted
+        fit, (name, s) = fits[t], per[t][0]
+        bull = base is None or s["fwd"] >= base["fwd"]
+        lines = [f"{BADGES[s['verdict']]} **{verdict_tag(s['verdict'])[1]} · weekly · {t} closed "
+                 f"{' and '.join(closed_where(n) for n, _ in per[t])}** · "
+                 f"Friday {week:%b %d} close ${_p(float(fit['weeks']['close'].iloc[-1]))}"]
+        lines += [f"Back-test{f' ({closed_where(n)})' if len(per[t]) > 1 else ''}: {weekly_stat(g)}{vs}{strength(g)}."
+                  for n, g in per[t]]
+        out.append({"ticker": t, "name": name, "bull": bull, "weeks": fit["weeks"], "verdict": s["verdict"],
+                    "overlay": weekly_overlay(fit, name), "text": "\n".join(lines + [DISCLAIMER])})
+    return out
 
 
 def recent_bullish(store: dict, ticker: str, before: dt.datetime, days: int = 7) -> list[dict]:

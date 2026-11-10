@@ -25,14 +25,22 @@ judged as they'd have been live (see replay_check.py).
             reaching the nearest gap, G3 a falling day reaching the gap below by
             weekly RSI). EDGE = 50+ cases and 10+ points apart, either way (more or
             less likely), and the same way round in each half when the file has dates.
-  weekly    backtest_structures.py Part B: the next 13 weeks after a weekly channel /
-            wedge position vs all weeks. EDGE = 50+ weeks, 2+ points apart, the
+  weekly    backtest_structures.py Part B: the next 3 weeks (WEEK_HORIZON) after a weekly
+            channel / wedge close vs all weeks. EDGE = 50+ weeks, 0.5+ points apart (0.25+ in each half), the
             same way round in each half, and the move itself that way (up for
             better, down for worse).
   method    backtest_patterns.py Part 2: daily long method trades with a bullish
             breakout in the week before the entry vs without. Flagged when it's
             worse (or better) in every variant tested.
 Fewer than 50 cases: "too few to tell" (no edge).
+
+On top of those rules, EDGE (and WORSE) must be clear of luck: the gap to the
+comparison has to be 2+ standard errors (Z_EDGE) over 20+ separate events
+(MIN_EVENTS), counting alerts that fire close
+together as ONE event -- 30 ETFs breaking out in the same sell-off are one
+observation, not 30. Events are grouped by day, week or month, whichever covers
+the outcome window (CLUSTERS). A rule that passes the averages but not this is
+WEAK: shown as "WEAK EDGE", never posted as EDGE.
 """
 
 from __future__ import annotations
@@ -53,7 +61,16 @@ EDGES_FILE = SKILL_DIR / "backtest_edges.json"
 MIN_N = 50
 MOVE_EDGE, MOVE_MIN, HALF_EDGE = 0.15, 0.15, 0.10      # points (pattern / setup moves)
 PROB_EDGE, PROB_HALF = 0.10, 0.05                      # share reaching a level (gaps)
-WEEK_EDGE, WEEK_HALF = 2.0, 1.0                        # points over 13 weeks
+WEEK_HORIZON = 3                                       # weekly outlook: the next 3 weeks
+WEEK_EDGE, WEEK_HALF = 0.5, 0.25                       # points over WEEK_HORIZON weeks (2.0 / 1.0 at 13)
+
+Z_EDGE = 2.0                                           # standard errors clear of the comparison
+MIN_EVENTS = 20                                        # separate events (clusters) needed for EDGE / WORSE
+# how far apart two events must be to count as separate, by what the outcome window covers
+CLUSTERS = {"patterns": {"1h": "D", "2h": "D", "4h": "W", "1d": "W"},       # 5 candles
+            "setups": {"1h": "W", "2h": "W", "4h": "M", "1d": "M"},         # up to 30 candles
+            "gaps": "M", "gap_targets": "M", "weekly_rsi_gap": "M",          # 20 candles / days
+            "weekly": "M"}                                                   # 3 weeks
 
 G1_SIZES = ((0.5, 1, "0.5-1%"), (1, 2, "1-2%"), (2, 99, "> 2%"))
 G3_BUCKETS = ((0, 30, "< 30"), (30, 40, "30-40"), (40, 50, "40-50"), (50, 101, ">= 50"))
@@ -134,6 +151,41 @@ def rate_week(n: int, fwd: float, base: float, halves: tuple[float, float] | Non
     return "none"            # weaker than average but still up (or stronger but still down)
 
 
+def clustered(x, when, by: str) -> tuple[float, float | None, int]:
+    """(mean, standard error, separate events) of `x`, with every event in the same day / week /
+    month (`by` = D / W / M) counted as one cluster."""
+    x = pd.Series(np.asarray(x, dtype=float))
+    t = pd.to_datetime(pd.Series(np.asarray(when)), utc=True, errors="coerce")
+    ok = x.notna() & t.notna()
+    x, t = x[ok], t[ok]
+    if len(x) < 2:
+        return (float(x.mean()) if len(x) else np.nan), None, len(x)
+    key = t.dt.tz_localize(None).dt.to_period(by)
+    mean = float(x.mean())
+    sums = (x - mean).groupby(key.to_numpy()).sum()
+    g = len(sums)
+    if g < 2:
+        return mean, None, g
+    return mean, float(np.sqrt(g / (g - 1) * float((sums ** 2).sum())) / len(x)), g
+
+
+def zscore(x, when, by: str) -> tuple[float | None, int]:
+    """(z, separate events): the mean of `x` in standard errors from zero (see clustered)."""
+    mean, se, g = clustered(x, when, by)
+    return (mean / se if se else None), g
+
+
+def tighten(verdict: str, z: float | None, sign: float = 1.0, events: int = 0) -> str:
+    """EDGE -> WEAK and WORSE -> NONE unless the gap is Z_EDGE standard errors clear, the right way
+    round, over MIN_EVENTS or more separate events."""
+    clear = z is not None and events >= MIN_EVENTS
+    if verdict == "edge" and not (clear and z * sign >= Z_EDGE):
+        return "weak"
+    if verdict == "worse" and not (clear and z <= -Z_EDGE):
+        return "none"
+    return verdict
+
+
 def _r(v, nd=3):
     return None if v is None or not np.isfinite(v) else round(float(v), nd)
 
@@ -152,12 +204,14 @@ def _patterns(out: dict) -> None:
         hv = _halves(g)
         halves = None if hv is None or not all(len(x) for x in hv) else tuple(float(x.ret5.mean()) - b5 for x in hv)
         ret5 = float(g.ret5.mean()) if len(g) else np.nan
+        z, ev_n = zscore(g.ret5 - b5, g.time, CLUSTERS["patterns"].get(tf, "W")) if len(g) else (None, 0)
         out["patterns"][f"{tf}|{kind}|{d}"] = {
             "n": int(len(g)), "ret5": _r(ret5), "base5": _r(b5), "ret10": _r(g.ret10.mean()),
             "win5": _r((g.ret5 > 0).mean()), "failed": _r(g.failed.dropna().astype(float).mean()),
             "target": _r(g.target.dropna().astype(float).mean()),
             "half1": _r(None if hv is None else hv[0].ret5.mean()), "half2": _r(None if hv is None else hv[1].ret5.mean()),
-            "verdict": rate_move(len(g), ret5, b5, halves)}
+            "z": _r(z, 2), "events": ev_n,
+            "verdict": tighten(rate_move(len(g), ret5, b5, halves), z, events=ev_n)}
 
 
 def _setups(out: dict) -> None:
@@ -171,21 +225,24 @@ def _setups(out: dict) -> None:
         halves = None if hv is None or not all(len(x) for x in hv) else \
             tuple(float(x.ret.mean() - x.rand_ret.mean()) for x in hv)
         ret, rnd = float(g.ret.mean()), float(g.rand_ret.mean())
+        z, ev_n = zscore(g.ret - g.rand_ret, g.time, CLUSTERS["setups"].get(tf, "M"))
         out["setups"][f"{tf}|{kind}|{leg}|{d}"] = {
             "n": int(len(g)), "avg": _r(ret), "random": _r(rnd), "target": _r((g.exit == "target").mean()),
             "stop": _r((g.exit == "stop").mean()),
             "half1": _r(None if hv is None else hv[0].ret.mean()), "half2": _r(None if hv is None else hv[1].ret.mean()),
             "edge1": _r(None if halves is None else halves[0]), "edge2": _r(None if halves is None else halves[1]),
-            "verdict": rate_move(len(g), ret, rnd, halves)}
+            "z": _r(z, 2), "events": ev_n,
+            "verdict": tighten(rate_move(len(g), ret, rnd, halves), z, events=ev_n)}
 
 
-def _prob_entry(g: pd.DataFrame, hit: str, rand: str) -> dict:
+def _prob_entry(g: pd.DataFrame, hit: str, rand: str, by: str = "M") -> dict:
     hv = _halves(g)
     halves = None if hv is None or not all(len(x) for x in hv) else \
         tuple(float(x[hit].mean() - x[rand].mean()) for x in hv)
     h, r = float(g[hit].mean()), float(g[rand].mean())
-    return {"n": int(len(g)), "hit": _r(h), "random": _r(r), "dated": hv is not None,
-            "verdict": rate_prob(len(g), h, r, halves), "more": bool(h > r)}
+    z, ev_n = zscore(g[hit].astype(float) - g[rand].astype(float), g["time"], by) if "time" in g else (None, 0)
+    return {"n": int(len(g)), "hit": _r(h), "random": _r(r), "dated": hv is not None, "z": _r(z, 2), "events": ev_n,
+            "verdict": tighten(rate_prob(len(g), h, r, halves), z, 1.0 if h >= r else -1.0, ev_n), "more": bool(h > r)}
 
 
 def _gaps(out: dict) -> None:
@@ -215,10 +272,17 @@ def _weekly(out: dict) -> None:
     if not f.exists():
         out["missing"].append("weekly structures (run backtest_structures.py)")
         return
-    w = pd.read_csv(f).dropna(subset=["fwd13"])
+    w = pd.read_csv(f)
+    col = f"fwd{WEEK_HORIZON}"
+    if col not in w:
+        out["missing"].append(f"weekly {WEEK_HORIZON}-week moves (re-run backtest_structures.py)")
+        return
+    w = w.dropna(subset=[col])
+    w["fwd"] = w[col]
     w["week"] = pd.to_datetime(w["week"], utc=True)
-    all13 = float(w.fwd13.mean())
-    out["weekly"]["all weeks"] = {"n": int(len(w)), "fwd13": _r(all13), "up13": _r((w.fwd13 > 0).mean()), "verdict": "none"}
+    all_ = float(w.fwd.mean())
+    out["weekly"]["all weeks"] = {"n": int(len(w)), "weeks": WEEK_HORIZON, "fwd": _r(all_), "up": _r((w.fwd > 0).mean()),
+                                  "verdict": "none"}
     hv_all = _halves(w, "week")
     for name, m in WEEKLY_GROUPS:
         g = w[m(w)]
@@ -229,10 +293,13 @@ def _weekly(out: dict) -> None:
             mid = w.week.min() + (w.week.max() - w.week.min()) / 2
             a, b = g[g.week < mid], g[g.week >= mid]
             wa, wb = w[w.week < mid], w[w.week >= mid]
-            hv = (float(a.fwd13.mean() - wa.fwd13.mean()), float(b.fwd13.mean() - wb.fwd13.mean())) if len(a) and len(b) else None
-        fwd = float(g.fwd13.mean())
-        out["weekly"][name] = {"n": int(len(g)), "fwd13": _r(fwd), "up13": _r((g.fwd13 > 0).mean()),
-                               "verdict": rate_week(len(g), fwd, all13, hv)}
+            hv = (float(a.fwd.mean() - wa.fwd.mean()), float(b.fwd.mean() - wb.fwd.mean())) if len(a) and len(b) else None
+        fwd = float(g.fwd.mean())
+        z, ev_n = zscore(g.fwd - all_, g.week, CLUSTERS["weekly"])
+        out["weekly"][name] = {"n": int(len(g)), "weeks": WEEK_HORIZON, "fwd": _r(fwd), "up": _r((g.fwd > 0).mean()),
+                               "z": _r(z, 2), "events": ev_n,
+                               "half1": _r(hv[0]) if hv else None, "half2": _r(hv[1]) if hv else None,
+                               "verdict": tighten(rate_week(len(g), fwd, all_, hv), z, 1.0 if fwd >= all_ else -1.0, ev_n)}
 
 
 def _method(out: dict) -> None:
@@ -250,13 +317,21 @@ def _method(out: dict) -> None:
         a, b = g[g.bull_pat], g[~g.bull_pat]
         if len(a) < 5 or len(b) < 5:
             continue
+        ma, sa, ga = clustered(a.ret, a.entry_time, "M")
+        mb, sb, gb = clustered(b.ret, b.entry_time, "M")
+        z = (ma - mb) / np.sqrt(sa ** 2 + sb ** 2) if sa and sb else None
         rows[f"{bias}|{entry}|{ex}"] = {"with": int(len(a)), "with_win": _r((a.ret > 0).mean()), "with_avg": _r(a.ret.mean()),
                                         "without": int(len(b)), "without_win": _r((b.ret > 0).mean()),
-                                        "without_avg": _r(b.ret.mean())}
+                                        "without_avg": _r(b.ret.mean()), "z": _r(z, 2), "events": int(min(ga, gb))}
         worse += a.ret.mean() < b.ret.mean()
         better += a.ret.mean() > b.ret.mean()
     verdict = "worse" if rows and worse == len(rows) else ("edge" if rows and better == len(rows) else "none")
+    # clear of luck? judged on the variant with the most trades (the variants share trades, so
+    # "worse in all 12" is one finding, not twelve)
+    big = max(rows.values(), key=lambda r: r["with"] + r["without"]) if rows else None
+    clear = bool(big and big["z"] is not None and big["events"] >= MIN_EVENTS and abs(big["z"]) >= Z_EDGE)
     out["method"]["bullish pattern before entry"] = {"variants": rows, "worse_in": int(worse), "of": len(rows),
+                                                      "z": big["z"] if big else None, "clear": clear,
                                                       "verdict": verdict}
 
 
@@ -320,7 +395,9 @@ def main(argv=None) -> int:
         rows = t[sec]
         edge = [k for k, v in rows.items() if v["verdict"] == "edge"]
         worse = [k for k, v in rows.items() if v["verdict"] == "worse"]
+        weak = [k for k, v in rows.items() if v["verdict"] == "weak"]
         print(f"{sec}: {len(rows)} groups, EDGE: {', '.join(edge) or 'none'}"
+              + (f"; WEAK: {', '.join(weak)}" if weak else "")
               + (f"; worse than average: {', '.join(worse)}" if worse else ""))
     m = t["method"].get("bullish pattern before entry")
     if m:

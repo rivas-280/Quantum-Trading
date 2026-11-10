@@ -136,7 +136,8 @@ def pattern_warning(patterns_store: dict | None, ticker: str, before, entry: boo
     stat = (f" — this method (4h-confirmed, MACD exit): {v['with']} trades, {v['with_win']:.0%} won, "
             f"{v['with_avg']:+.2f}% avg, vs {v['without']} trades, {v['without_win']:.0%}, {v['without_avg']:+.2f}% without; "
             f"worse in {m['worse_in']} of {m['of']} variants") if v else ""
-    flag = "Back-test warning (EDGE)" if m.get("verdict") == "worse" else "Back-test note (NO EDGE)"
+    flag = ("Back-test note (NO EDGE)" if m.get("verdict") != "worse" else
+            "Back-test warning (EDGE)" if m.get("clear") else "Back-test warning (WEAK EDGE: could still be luck)")
     return [f":warning: **{flag}:** a bullish breakout came in the week before {'this entry' if entry else 'this setup'} "
             f"({names}). Method trades after one did worse{stat}."]
 

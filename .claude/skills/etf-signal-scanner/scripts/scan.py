@@ -397,7 +397,37 @@ def fetch_csv(ticker: str, csv_dir: Path) -> pd.DataFrame:
 def clean_bars(df: pd.DataFrame) -> pd.DataFrame:
     df = df.dropna(subset=["open", "high", "low", "close"])
     df = df[~df.index.duplicated(keep="last")].sort_index()
-    return df.astype(float)
+    return adjust_splits(df.astype(float))
+
+
+SPLIT_RATIOS = (2, 3, 4, 5, 6, 8, 10, 15, 20, 25, 30, 40, 50)
+
+
+def adjust_splits(df: pd.DataFrame, min_gap: float = 0.4, tol: float = 0.05) -> pd.DataFrame:
+    """Undo a stock split the feed hasn't applied to older candles (Webull's intraday SOXX
+    candles before its 3-for-1 split on 2026-11-05): a gap from one close to the next open
+    that's within `tol` of a whole split ratio (2:1, 3:1 ... or a reverse split) rescales
+    every earlier candle, prices / ratio and volume x ratio. Other big gaps are left for
+    check_price_jumps to refuse."""
+    if len(df) < 2 or not {"open", "close"} <= set(df.columns):
+        return df
+    prev, opn = df["close"].shift(1).to_numpy(), df["open"].to_numpy()
+    with np.errstate(divide="ignore", invalid="ignore"):
+        r = prev / opn
+    idx = [i for i in range(1, len(df)) if np.isfinite(r[i]) and r[i] > 0 and abs(1 / r[i] - 1) > min_gap]
+    if not idx:
+        return df
+    df = df.copy()
+    prices = [c for c in ("open", "high", "low", "close") if c in df]
+    for i in idx:
+        k = next((k for k in SPLIT_RATIOS for kk in (k, 1 / k) if abs(r[i] / kk - 1) <= tol), None)
+        if k is None:
+            continue
+        kk = k if r[i] > 1 else 1 / k
+        df.iloc[:i, [df.columns.get_loc(c) for c in prices]] /= kk
+        if "volume" in df:
+            df.iloc[:i, df.columns.get_loc("volume")] *= kk
+    return df
 
 
 _AGG = {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}
@@ -1241,8 +1271,10 @@ def run_pattern_alerts(scan: dict, cfg: dict, frames: dict, now: dt.datetime) ->
         return [], {}, None
     for n in notes:
         print(f"{now.astimezone(ET):%Y-%m-%d %H:%M} pattern alert: {n['ticker'] or '-'} {n['kind']}"
-              f"{' (EDGE)' if n.get('edge') else ''}", file=sys.stderr, flush=True)
-    scan["pattern_alerts"] = {"edge": [n["ticker"] + " " + n["kind"] for n in notes if n.get("edge")],
+              f"{' (' + pattern_alerts.verdict_tag(n.get('verdict'))[1] + ')' if n.get('edge') else ''}",
+              file=sys.stderr, flush=True)
+    scan["pattern_alerts"] = {"edge": [n["ticker"] + " " + n["kind"] for n in notes if n.get("verdict") == "edge"],
+                              "weak": [n["ticker"] + " " + n["kind"] for n in notes if n.get("verdict") == "weak"],
                               "no_edge": sum(n.get("lines", 0) for n in notes if n["kind"] == "no_edge"),
                               "weekly": any(n["kind"] == "weekly" for n in notes)}
     return notes, chart_frames, store
@@ -1371,7 +1403,7 @@ def attach_charts(scan: dict, cfg: dict, frames: dict) -> None:
             images.append(str(snapshot.render(frame, target["ticker"], target["timeframe"], cfg,
                                               direction=target["direction"], level=target["level"],
                                               name=target["name"], funds=target["funds"], source=source,
-                                              bars=bars, overlay=target.get("overlay"),
+                                              bars=int(target.get("bars") or bars), overlay=target.get("overlay"),
                                               note=target.get("note", "signal candle"),
                                               headline=target.get("headline"))))
         except Exception as exc:               # a chart must never cost an alert
