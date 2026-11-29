@@ -103,6 +103,12 @@ Double-click **ETF Scanner** on the Desktop to open the dashboard:
   isn't running. **Pause**: stops scanning and alerts until you press Start (it
   stays paused across reboots). **Scan now**: runs a full scan straight away, even
   outside scan hours. **Open log**: opens `scanner.log`.
+- **Check before buying**: type a fund (e.g. `SOXL`, or `SOXS` for the short side)
+  and press **Check**. It looks at the fund's underlying (SOXX for both) on the last
+  completed regular-hours 4h candle and says whether it leans your way (green),
+  against you (red) or neither (amber), with the numbers. Typing the ETF itself
+  (`SPY`) checks a long position. It's a filter to help avoid fighting the 4h chart,
+  not a buy signal.
 - **ETFs to scan ▾**: opens a checklist of every ETF in `config.yaml`. Tick the ones
   you care about and press **Apply**. The scanner switches within a few seconds: it
   only scans, and only posts Slack alerts for, the ticked ones, and the table shows

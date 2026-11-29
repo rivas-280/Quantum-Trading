@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """ETF Signal Scanner dashboard: a small desktop window that shows whether the
 scanner is running, what it found the last time it checked, and lets you
-start / pause it, run a scan right away, or choose which ETFs it scans.
+start / pause it, run a scan right away, choose which ETFs it scans, or check
+whether the 4h chart leans your way before you buy a fund.
 
 The scanning itself (and every Slack post) is done by the background scanner,
 `scan.py --loop --post-slack`, which on Windows runs as the scheduled task
@@ -21,8 +22,10 @@ import datetime as dt
 import io
 import json
 import os
+import queue
 import subprocess
 import sys
+import threading
 import time
 import tkinter as tk
 from pathlib import Path
@@ -229,6 +232,20 @@ class TickerPicker(tk.Toplevel):
         self.destroy()
 
 
+# ---------------------------------------------------------------- 4h-lean check before buying
+def run_check(ticker: str) -> tuple[dict | None, list[str]]:
+    """Runs in a worker thread: (result, text lines) or (None, [error])."""
+    try:
+        import scan                     # pandas / data sources: loaded on first check only
+        c = scan.entry_check(scan.load_config(CONFIG_FILE), ticker)
+        return c, scan.entry_check_text(c)
+    except Exception as exc:
+        return None, [f"Couldn't check {ticker.upper()}: {exc}"]
+
+
+CHECK_COLORS = {"with": GREEN, "against": RED, "neutral": AMBER}
+
+
 # ---------------------------------------------------------------- scheduled task
 def task_state() -> str | None:
     """'Running' / 'Ready' / 'Disabled', or None if the task isn't installed."""
@@ -296,7 +313,7 @@ class Dashboard(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("ETF Signal Scanner")
-        self.geometry("1180x720")
+        self.geometry("1180x820")
         self.minsize(900, 520)
         if ICON_FILE.exists():
             try:
@@ -349,6 +366,26 @@ class Dashboard(tk.Tk):
         for i, b in enumerate((self.btn_start, self.btn_pause, self.btn_scan, self.btn_pick,
                                self.btn_log, self.btn_webull)):
             b.grid(row=0, column=i, padx=(0, 8))
+
+        check = ttk.Labelframe(self, text=" Check before buying: does the 4h chart lean your way? ",
+                               padding=(10, 6))
+        check.pack(fill="x", padx=14, pady=(6, 0))
+        ttk.Label(check, text="Fund:").grid(row=0, column=0, sticky="w")
+        self.check_var = tk.StringVar(self)
+        self.check_entry = ttk.Entry(check, textvariable=self.check_var, width=10, font=("Segoe UI", 11))
+        self.check_entry.grid(row=0, column=1, sticky="w", padx=(6, 6))
+        self.check_entry.bind("<Return>", lambda e: self.check_fund())
+        self.btn_check = ttk.Button(check, text="Check", command=self.check_fund)
+        self.btn_check.grid(row=0, column=2, sticky="w")
+        ttk.Label(check, text="e.g. SOXL to go long semis, SOXS to go short; the ETF itself (SPY) counts as long.",
+                  foreground=GREY).grid(row=0, column=3, sticky="w", padx=(12, 0))
+        self.check_head = ttk.Label(check, text="", font=("Segoe UI", 11, "bold"))
+        self.check_head.grid(row=1, column=0, columnspan=4, sticky="w", pady=(6, 0))
+        self.check_body = ttk.Label(check, text="", foreground=GREY, justify="left")
+        self.check_body.grid(row=2, column=0, columnspan=4, sticky="w")
+        check.columnconfigure(3, weight=1)
+        self.check_results: queue.Queue = queue.Queue()
+        self.checking = None
 
         info = ttk.Frame(self, padding=(14, 6, 14, 6))
         info.pack(fill="x")
@@ -462,6 +499,32 @@ class Dashboard(tk.Tk):
         self.say("Scan requested. It starts within 5 seconds and takes a minute or two; "
                  "new signals are posted to Slack as usual.")
         self.after(500, self.refresh_once)
+
+    def check_fund(self):
+        ticker = self.check_var.get().strip().upper()
+        if not ticker or self.checking:
+            return
+        self.checking = ticker
+        self.btn_check.state(["disabled"])
+        self.check_head.configure(text=f"Checking {ticker}…", foreground=BLUE)
+        self.check_body.configure(text="")
+        threading.Thread(target=lambda: self.check_results.put((ticker, *run_check(ticker))), daemon=True).start()
+        self.after(100, self._check_done)
+
+    def _check_done(self):
+        try:
+            ticker, result, lines = self.check_results.get_nowait()
+        except queue.Empty:
+            self.after(100, self._check_done)
+            return
+        self.checking = None
+        self.btn_check.state(["!disabled"])
+        color = CHECK_COLORS.get((result or {}).get("verdict"), RED)
+        checked = parse_time((result or {}).get("checked_at"))
+        self.check_head.configure(text=lines[0], foreground=color)
+        note = (f"Checked {when(checked)}. Uses the last completed regular-hours 4h candle, so it can "
+                "differ from the live 4h column below.") if checked else ""
+        self.check_body.configure(text="\n".join(lines[1:] + ([note] if note else [])))
 
     def choose_tickers(self):
         if self.picker is not None and self.picker.winfo_exists():

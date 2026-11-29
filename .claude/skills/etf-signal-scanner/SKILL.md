@@ -28,6 +28,8 @@ thresholds, lengths, timeframes, the loop interval and the ticker universe
 - *(empty)*: run one scan and report.
 - `loop` or `loop N`: start a recurring scan (see Looping below).
 - `stop`: stop a running loop.
+- `check TICKER[,TICKER]` (e.g. `check SOXL`): before buying a fund, does the 4h
+  chart of its underlying lean the trade's way? See "Checking a fund before buying".
 - `all`: also show the indicator table for every ticker.
 - `force`: scan even outside market hours.
 - A comma-separated ticker list (e.g. `SOXX,QQQ`): scan only those, including tickers not in the universe.
@@ -79,6 +81,21 @@ thresholds, lengths, timeframes, the loop interval and the ticker universe
 5. Do not place trades or tell the user to buy anything. Present setups as
    candidates to check; leveraged ETFs reset daily and decay, so mention it
    once if the user seems to be holding positions overnight.
+
+## Checking a fund before buying
+
+On `check TICKER` (or "should I buy SOXS?", "does the 4h lean my way on TQQQ?") run:
+```bash
+python3 .claude/skills/etf-signal-scanner/scripts/scan.py --check SOXL[,SOXS] --json
+```
+Each result has `verdict` ("with" / "against" / "neutral"), what the fund bets on
+(`underlying`, `direction`, `label` such as "3x inverse leveraged"), the counts
+`met_with` / `met_against` on the last completed regular-hours 4h candle, RSI and
+StochRSI, and `forming` (which way the still-open candle leans; it can change).
+Reply with the verdict first, for example "SOXS (3x inverse leveraged, short SOXX):
+the 4h chart leans against you, upside 2/4 vs downside 0/4", then the numbers.
+It's a filter, not a trade signal: say so, and don't tell the user to buy or sell.
+The same check is the "Check before buying" box in the Windows dashboard.
 
 ## Looping
 

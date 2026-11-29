@@ -1145,6 +1145,130 @@ def emit(scan: dict, cfg: dict, args) -> None:
         print(format_text(scan, cfg, args.all), flush=True)
 
 
+# ---------------------------------------------------------------- 4h-lean check before buying
+# Before you buy a fund, which way does the 4h chart of its underlying lean?
+# Judged on the last *completed* regular-hours 4h candle (09:30-13:30 or
+# 13:30-16:00 ET): the same definition that, replayed on past trades, separated
+# entries with small worst-case losses from the ones that blew up.
+
+CHECK_TF = "4h"
+
+
+def resolve_fund(cfg: dict, ticker: str) -> dict:
+    """What buying `ticker` is a bet on: its underlying and the direction."""
+    t = ticker.strip().upper()
+    for entry in cfg["universe"]:
+        u, name = entry["underlying"], entry.get("name", entry["underlying"])
+        if t == u:
+            return {"fund": t, "underlying": u, "name": name, "direction": "bull", "leverage": 1.0,
+                    "label": "the ETF itself", "known": True}
+        for e in _etfs(entry.get("bull"), False) + _etfs(entry.get("bear"), True):
+            if e["ticker"] == t:
+                return {"fund": t, "underlying": u, "name": name,
+                        "direction": "bull" if e["type"] == "leveraged" else "bear",
+                        "leverage": e["leverage"], "label": describe_etf(e).split(" (", 1)[1].rstrip(")"),
+                        "known": True}
+    return {"fund": t, "underlying": t, "name": t, "direction": "bull", "leverage": 1.0,
+            "label": "not in your ETF list, checked as buying it outright", "known": False}
+
+
+def _check_bars(cfg: dict, underlying: str) -> tuple[pd.DataFrame, str, str | None]:
+    """Regular-hours 4h candles for the check, falling back like the scanner does."""
+    data_cfg = dict(cfg["data"], include_prepost=False)
+    session = None
+    if data_cfg.get("source", "yfinance") == "yahoo":
+        import requests
+        session = requests.Session()
+    try:
+        return load_bars(underlying, [CHECK_TF], data_cfg, session)[CHECK_TF], data_cfg.get("source", "yfinance"), None
+    except Exception as exc:
+        fallback = data_cfg.get("fallback_source")
+        if data_cfg.get("source") != "webull" or not fallback:
+            raise
+        data_cfg["source"] = fallback
+        bars = load_bars(underlying, [CHECK_TF], data_cfg, None)[CHECK_TF]
+        return bars, fallback, f"Webull unavailable ({str(exc)[:120]}); used {fallback} data"
+
+
+def _side_of(res: dict, direction: str) -> str:
+    side = lean(res)["side"]
+    if side == "neutral":
+        return "neutral"
+    return "with" if (side == "upside") == (direction == "bull") else "against"
+
+
+def entry_check(cfg: dict, ticker: str, now: dt.datetime | None = None,
+                bars: pd.DataFrame | None = None) -> dict:
+    """Does the 4h chart of `ticker`'s underlying lean the way the trade bets?
+    verdict: "with" | "against" | "neutral"."""
+    now = now or dt.datetime.now(tz=ET)
+    f = resolve_fund(cfg, ticker)
+    source, note = (cfg["data"].get("source", "yfinance"), None)
+    if bars is None:
+        bars, source, note = _check_bars(cfg, f["underlying"])
+    bars = clean_bars(bars) if not bars.empty else bars
+    closed = drop_forming_bar(bars, CHECK_TF, now)
+    if len(closed) < min_bars_needed(cfg["indicators"]):
+        raise RuntimeError(f"not enough 4h history for {f['underlying']} ({len(closed)} candles)")
+    res = analyze(closed, cfg)
+    bull = f["direction"] == "bull"
+    you, other = (res["bull"], res["bear"]) if bull else (res["bear"], res["bull"])
+    i = res["indicators"]
+    start = closed.index[-1]
+    forming = None
+    if len(bars) > len(closed):                     # the 4h candle still in progress
+        live = analyze(bars, cfg)
+        forming = {"start": bars.index[-1].isoformat(), "end": bar_end(bars.index[-1], CHECK_TF).isoformat(),
+                   "verdict": _side_of(live, f["direction"])}
+    return {**f, "verdict": _side_of(res, f["direction"]),
+            "candle_start": start.isoformat(), "candle_end": bar_end(start, CHECK_TF).isoformat(),
+            "met_with": you["met"], "met_against": other["met"], "enabled": you["enabled"],
+            "conditions": you["conditions"], "macd": you["details"].get("macd"),
+            "against_conditions": other["conditions"],
+            "price": res["price"], "rsi14": i.get("rsi14"), "stoch_k": i.get("stoch_k"),
+            "bb_lower": i.get("bb_lower"), "bb_upper": i.get("bb_upper"), "low": i.get("low"), "high": i.get("high"),
+            "forming": forming, "source": source, "source_note": note,
+            "checked_at": now.astimezone(ET).isoformat(timespec="seconds")}
+
+
+CHECK_NAMES = {"rsi": "RSI", "stochrsi": "StochRSI", "macd": "MACD", "bollinger": "Bollinger"}
+
+
+def entry_check_text(c: dict) -> list[str]:
+    """Headline + detail lines, plain text with emoji (dashboard, terminal, Slack)."""
+    bet = "goes up" if c["direction"] == "bull" else "goes down"
+    what = (f"{c['fund']} ({c['label']}, a bet that {c['underlying']} {bet})" if c["fund"] != c["underlying"]
+            else f"{c['fund']} ({c['label']})")
+    head = {"with": f"✅ {what}: the 4h chart leans your way",
+            "against": f"⚠️ {what}: the 4h chart leans AGAINST you",
+            "neutral": f"➖ {what}: the 4h chart is neutral"}[c["verdict"]]
+    start, end = dt.datetime.fromisoformat(c["candle_start"]), dt.datetime.fromisoformat(c["candle_end"])
+    your_way = "upside" if c["direction"] == "bull" else "downside"
+    other_way = "downside" if c["direction"] == "bull" else "upside"
+    for_you = [CHECK_NAMES[k] for k, v in c["conditions"].items() if v]
+    for_them = [CHECK_NAMES[k] for k, v in c["against_conditions"].items() if v]
+    lines = [head,
+             f"Last completed 4h candle of {c['underlying']} ({start:%a %b %d %H:%M}-{end:%H:%M} ET): "
+             f"{your_way} {c['met_with']}/{c['enabled']}"
+             + (f" ({', '.join(for_you)})" if for_you else "")
+             + f" vs {other_way} {c['met_against']}/{c['enabled']}"
+             + (f" ({', '.join(for_them)})" if for_them else ""),
+             f"RSI {_whole(c['rsi14'])} · StochRSI {_whole(c['stoch_k'])} · price ${_fmt(c['price'], 2)} "
+             f"between bands ${_fmt(c['bb_lower'], 2)}-${_fmt(c['bb_upper'], 2)}"]
+    if c.get("forming"):
+        fs = dt.datetime.fromisoformat(c["forming"]["start"])
+        fe = dt.datetime.fromisoformat(c["forming"]["end"])
+        same = c["forming"]["verdict"] == c["verdict"]
+        word = {"with": "your way", "against": "against you", "neutral": "neutral"}[c["forming"]["verdict"]]
+        lines.append(f"The candle forming now ({fs:%H:%M}-{fe:%H:%M}) leans {word}"
+                     + ("" if same else "; it can still change before it closes") + ".")
+    if not c["known"]:
+        lines.append(f"{c['fund']} isn't in config.yaml, so this checks {c['fund']}'s own chart as a long position.")
+    if c.get("source_note"):
+        lines.append(c["source_note"])
+    return lines
+
+
 # ---------------------------------------------------------------- dashboard link
 # The --loop scanner and the desktop dashboard (dashboard.py) talk through two
 # small JSON files in state/: the dashboard writes control.json (pause, scan
@@ -1387,6 +1511,8 @@ def main(argv=None) -> int:
     p.add_argument("--test-slack", action="store_true", help="post one test message via the webhook and exit")
     p.add_argument("--webull-login", action="store_true",
                    help="log in to the Webull OpenAPI (approve the request in the Webull app), check data access, and exit")
+    p.add_argument("--check", metavar="TICKER[,TICKER]",
+                   help="before buying: does the 4h chart of each fund's underlying lean your way? (e.g. SOXL,SOXS)")
     p.add_argument("--announce", choices=["start", "stop"],
                    help="post the started/stopped status message via the webhook and exit")
     args = p.parse_args(argv)
@@ -1424,6 +1550,22 @@ def main(argv=None) -> int:
         print(("Webull: " if result["ok"] else "Webull problem: ") + result["message"]
               + (f" (login valid until {exp:%a %b %d})" if result["ok"] and exp else ""), flush=True)
         return 0 if result["ok"] else 1
+
+    if args.check:
+        results, failed = [], False
+        for t in [x.strip() for x in args.check.split(",") if x.strip()]:
+            try:
+                results.append(entry_check(cfg, t))
+            except Exception as exc:
+                failed = True
+                results.append({"fund": t.upper(), "error": f"{type(exc).__name__}: {exc}"})
+        if args.json:
+            print(json.dumps(results, indent=2, default=str))
+        else:
+            for c in results:
+                print("\n".join(entry_check_text(c)) if "error" not in c else f"{c['fund']}: check failed: {c['error']}")
+                print()
+        return 1 if failed else 0
 
     if args.announce:
         url, msg = webhook_url(), lifecycle_message(cfg, args.announce, int(cfg.get("interval_minutes", 15)))

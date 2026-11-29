@@ -1,6 +1,7 @@
 import argparse
 import datetime as dt
 import json
+import time
 import sys
 from pathlib import Path
 
@@ -868,3 +869,101 @@ def test_webull_outage_and_recovery_posted_once(cfg, tmp_path, monkeypatch):
     back = scan.update_status(t, cfg, up)
     assert len(back) == 1 and "Webull data is back" in back[0]
     assert scan.update_status(t, cfg, up) == []
+
+
+# ---------------------------------------------------------------- 4h-lean check before buying
+
+def fourh_bars(last_start="2026-11-06 13:30", fall=True, n=160):
+    """Regular-hours 4h candles (09:30 and 13:30 each weekday) ending in a sharp
+    drop (oversold -> leans up) or a sharp rally (overbought -> leans down)."""
+    days = pd.bdate_range(end=pd.Timestamp(last_start).normalize(), periods=n // 2 + 1)
+    idx = pd.DatetimeIndex([pd.Timestamp(f"{d.date()} {h}", tz=ET) for d in days for h in ("09:30", "13:30")])
+    idx = idx[idx <= pd.Timestamp(last_start, tz=ET)][-n:]
+    rng = np.random.default_rng(1)
+    close = 100 + np.cumsum(rng.normal(0, 0.4, len(idx)))
+    close[-8:] += np.linspace(0, -12 if fall else 12, 8)
+    return pd.DataFrame({"open": close, "high": close + 0.3, "low": close - (2.5 if fall else 0.3),
+                         "close": close, "volume": 1.0}, index=idx)
+
+
+def test_resolve_fund(cfg):
+    soxl, soxs = scan.resolve_fund(cfg, "soxl"), scan.resolve_fund(cfg, "SOXS")
+    assert (soxl["underlying"], soxl["direction"], soxl["label"]) == ("SOXX", "bull", "3x leveraged")
+    assert (soxs["underlying"], soxs["direction"], soxs["label"]) == ("SOXX", "bear", "3x inverse leveraged")
+    assert scan.resolve_fund(cfg, "SPY")["direction"] == "bull" and scan.resolve_fund(cfg, "SPY")["known"]
+    other = scan.resolve_fund(cfg, "mrvl")
+    assert other["underlying"] == "MRVL" and other["direction"] == "bull" and not other["known"]
+
+
+def test_entry_check_with_and_against(cfg):
+    now = dt.datetime(2026, 11, 6, 17, 0, tzinfo=ET)          # after the close: last candle is complete
+    bars = fourh_bars(fall=True)
+    up, down = scan.entry_check(cfg, "SOXL", now, bars), scan.entry_check(cfg, "SOXS", now, bars)
+    assert up["verdict"] == "with" and down["verdict"] == "against"
+    assert up["met_with"] > up["met_against"] and up["met_with"] == down["met_against"]
+    assert up["forming"] is None and up["candle_start"].startswith("2026-11-06T13:30")
+    assert scan.entry_check(cfg, "SOXS", now, fourh_bars(fall=False))["verdict"] == "with"
+    text = scan.entry_check_text(up)
+    assert text[0] == "✅ SOXL (3x leveraged, a bet that SOXX goes up): the 4h chart leans your way"
+    assert text[1].startswith("Last completed 4h candle of SOXX (Fri Nov 06 13:30-16:00 ET): upside")
+    assert scan.entry_check_text(down)[0].startswith("⚠️ SOXS (3x inverse leveraged, a bet that SOXX goes down)")
+
+
+def test_entry_check_ignores_the_forming_candle(cfg):
+    bars = fourh_bars(fall=True)
+    rally = bars.iloc[[-1]].copy()                              # a new candle that is still forming
+    rally.index = pd.DatetimeIndex([pd.Timestamp("2026-11-09 09:30", tz=ET)])
+    rally[["open", "high", "low", "close"]] = bars.close.iloc[-1] + 25
+    now = dt.datetime(2026, 11, 9, 11, 0, tzinfo=ET)
+    c = scan.entry_check(cfg, "SOXL", now, pd.concat([bars, rally]))
+    assert c["candle_start"].startswith("2026-11-06T13:30")    # judged on the last completed candle
+    assert c["verdict"] == "with" and c["forming"]["verdict"] != "with"
+    assert "it can still change before it closes" in scan.entry_check_text(c)[-1]
+
+
+def test_check_cli(cfg, monkeypatch, capsys):
+    monkeypatch.setattr(scan, "_check_bars", lambda c, u: (fourh_bars(fall=True), "yfinance", None))
+    monkeypatch.setattr(scan, "drop_forming_bar", lambda df, tf, now, *a: df)
+    assert scan.main(["--check", "SOXL,soxs"]) == 0
+    out = capsys.readouterr().out
+    assert "✅ SOXL" in out and "⚠️ SOXS" in out
+    assert scan.main(["--check", "SOXL", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["verdict"] == "with"
+    monkeypatch.setattr(scan, "_check_bars", lambda c, u: (_ for _ in ()).throw(RuntimeError("no data")))
+    assert scan.main(["--check", "SOXL"]) == 1 and "check failed: RuntimeError: no data" in capsys.readouterr().out
+
+
+def test_dashboard_check_box(cfg, tmp_path, monkeypatch):
+    tk = pytest.importorskip("tkinter")
+    import dashboard
+    for name in ("CONTROL_FILE", "DASHBOARD_FILE"):
+        monkeypatch.setattr(dashboard, name, tmp_path / f"{name.lower()}.json")
+    monkeypatch.setattr(dashboard, "task_state", lambda: None)
+    now = dt.datetime(2026, 11, 6, 17, 0, tzinfo=ET)
+    monkeypatch.setattr(scan, "_check_bars", lambda c, u: (fourh_bars(fall=True), "yfinance", None))
+    real = scan.entry_check
+    monkeypatch.setattr(scan, "entry_check", lambda c, t, *a, **k: real(c, t, now))
+    try:
+        app = dashboard.Dashboard()
+    except tk.TclError:
+        pytest.skip("no display")
+    try:
+        def check(t):
+            app.check_var.set(t)
+            app.check_fund()
+            for _ in range(200):
+                app.update()
+                if not app.checking:
+                    break
+                time.sleep(0.02)
+            return app.check_head.cget("text"), str(app.check_head.cget("foreground"))
+        head, color = check("soxl")
+        assert head.startswith("✅ SOXL") and color == dashboard.GREEN
+        assert "Last completed 4h candle of SOXX" in app.check_body.cget("text")
+        head, color = check("SOXS")
+        assert head.startswith("⚠️ SOXS") and color == dashboard.RED
+        monkeypatch.setattr(scan, "entry_check", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("Webull down")))
+        head, color = check("SPXL")
+        assert head == "Couldn't check SPXL: Webull down" and color == dashboard.RED
+    finally:
+        app.destroy()
