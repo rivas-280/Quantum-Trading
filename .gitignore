@@ -6,3 +6,5 @@ __pycache__/
 .claude/skills/etf-signal-scanner/slack_webhook_url.txt
 .claude/skills/etf-signal-scanner/.venv/
 .claude/skills/etf-signal-scanner/logs/
+# personal trade-history analysis (charts with P&L); keep out of git
+analysis/
