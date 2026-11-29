@@ -967,3 +967,114 @@ def test_dashboard_check_box(cfg, tmp_path, monkeypatch):
         assert head == "Couldn't check SPXL: Webull down" and color == dashboard.RED
     finally:
         app.destroy()
+
+
+# ---------------------------------------------------------------- position loss alerts
+
+def test_alert_levels():
+    assert scan.alert_levels(-9.9, 10, 10) == []
+    assert scan.alert_levels(-10, 10, 10) == [10]
+    assert scan.alert_levels(-23, 10, 10) == [10, 20]
+    assert scan.alert_levels(-56, 10, 10) == [10, 20, 30, 40, 50]
+    assert scan.alert_levels(-56, 10, 0) == [10]                       # repeat off
+    assert scan.alert_levels(5, 10, 10) == []
+    assert scan.alert_levels((80 / 100 - 1) * 100, 10, 10) == [10, 20]      # float noise at exactly -20%
+
+
+def position_env(cfg, tmp_path, monkeypatch, prices):
+    monkeypatch.setattr(scan, "POSITIONS_FILE", tmp_path / "positions.json")
+    monkeypatch.setattr(scan, "POSITION_ALERTS_FILE", tmp_path / "position_alerts.json")
+    monkeypatch.setattr(scan, "latest_price", lambda c, t: (prices[t], "2026-11-06T19:45:00-05:00", "yfinance"))
+    check = {"underlying": "SOXX", "direction": "bull", "verdict": "against", "met_with": 0, "met_against": 2,
+             "enabled": 4, "rsi14": 61.0, "stoch_k": 88.0}
+    monkeypatch.setattr(scan, "entry_check", lambda c, t, now=None: check)
+
+
+def test_position_alerts_fire_once_per_level(cfg, tmp_path, monkeypatch):
+    prices = {"SOXL": 95.0, "SPXS": 50.0}
+    position_env(cfg, tmp_path, monkeypatch, prices)
+    now = dt.datetime(2026, 11, 6, 19, 46, tzinfo=ET)
+    scan.write_json_atomic(scan.POSITIONS_FILE, {"positions": [
+        {"id": "a", "ticker": "soxl", "entry": 100.93, "shares": 28, "opened": "2026-10-29T05:08:47-04:00"},
+        {"id": "b", "ticker": "SPXS", "entry": 48.0, "opened": "2026-11-06T10:00:00-05:00"},
+        {"id": "bad", "ticker": "X", "entry": "oops"}]})
+    rows, msgs = scan.check_positions(cfg, now)
+    assert [r["ticker"] for r in rows] == ["SOXL", "SPXS"] and msgs == []        # -5.9%: no alert yet
+    prices["SOXL"] = 90.43                                                        # -10.4%
+    rows, msgs = scan.check_positions(cfg, now)
+    assert len(msgs) == 1 and rows[0]["alerted"] == 10 and rows[0]["lean"] == "against"
+    lines = msgs[0].split("\n")
+    assert lines[0] == (":warning: **SOXL position down 10.4%** · passed -10% · paid $100.93, now $90.43 · "
+                        "8 days 15 h held · about -$294")
+    assert lines[1] == "SOXX 4h chart leans against you (upside 0/4 vs downside 2/4, RSI 61, StochRSI 88)"
+    assert "Nothing is sold automatically" in lines[2]
+    assert scan.check_positions(cfg, now)[1] == []                               # no repeat at the same level
+    prices["SOXL"] = 44.22                                                        # -56%: one message, levels 20-50
+    rows, msgs = scan.check_positions(cfg, now)
+    assert len(msgs) == 1 and "down 56.2%** · passed -50%" in msgs[0] and rows[0]["alerted"] == 50
+    assert rows[1]["change_pct"] > 0 and rows[1]["alerted"] is None and rows[1]["pnl"] is None
+    scan.write_json_atomic(scan.POSITIONS_FILE, {"positions": [                   # sold SOXL, bought it again
+        {"id": "c", "ticker": "SOXL", "entry": 45.84, "opened": "2026-11-06T14:29:15-05:00"}]})
+    rows, msgs = scan.check_positions(cfg, now)
+    assert msgs == [] and json.loads(scan.POSITION_ALERTS_FILE.read_text()) == {}  # old alerts forgotten
+
+
+def test_position_price_error_is_shown_not_fatal(cfg, tmp_path, monkeypatch):
+    position_env(cfg, tmp_path, monkeypatch, {})
+    monkeypatch.setattr(scan, "latest_price", lambda c, t: (_ for _ in ()).throw(RuntimeError("no data")))
+    scan.write_json_atomic(scan.POSITIONS_FILE, {"positions": [{"id": "a", "ticker": "SOXL", "entry": 50}]})
+    rows, msgs = scan.check_positions(cfg)
+    assert msgs == [] and rows[0]["error"] == "RuntimeError: no data"
+
+
+def test_loop_checks_positions_when_added(cfg, tmp_path, monkeypatch):
+    position_env(cfg, tmp_path, monkeypatch, {"SOXL": 80.0})
+    add = lambda: scan.write_json_atomic(scan.POSITIONS_FILE, {"positions": [
+        {"id": "a", "ticker": "SOXL", "entry": 100.0, "opened": "2026-11-06T10:00:00-05:00"}]})
+    calls, posted, d = loop_harness(cfg, tmp_path, monkeypatch, [add])
+    assert [m.split("**")[1] for m in posted] == ["ETF scanner started", "SOXL position down 20.0%", "ETF scanner stopped"]
+    assert d["positions"][0]["ticker"] == "SOXL" and d["positions"][0]["alerted"] == 20
+
+
+def test_dashboard_positions(cfg, tmp_path, monkeypatch):
+    tk = pytest.importorskip("tkinter")
+    import dashboard
+    assert dashboard.parse_position("soxl", "$45.84", "28")[0]["ticker"] == "SOXL"
+    assert dashboard.parse_position("SOXL", "45.84", "")[0]["shares"] is None
+    assert dashboard.parse_position("", "45", "")[1].startswith("Enter the fund's ticker")
+    assert dashboard.parse_position("SOXL", "abc", "")[1].startswith("Enter the price you paid")
+    assert dashboard.parse_position("SOXL", "45", "-3")[1].startswith("Shares must be")
+    for name in ("CONTROL_FILE", "DASHBOARD_FILE", "POSITIONS_FILE"):
+        monkeypatch.setattr(dashboard, name, tmp_path / f"{name.lower()}.json")
+    monkeypatch.setattr(dashboard, "task_state", lambda: None)
+    monkeypatch.setattr(dashboard.messagebox, "askyesno", lambda *a, **k: True)
+    try:
+        app = dashboard.Dashboard()
+    except tk.TclError:
+        pytest.skip("no display")
+    try:
+        app.update()
+        assert app.pos.get_children() == ("__empty__",)
+        for k, v in (("ticker", "soxl"), ("price", "100.93"), ("shares", "28")):
+            app.pos_vars[k].set(v)
+        app.add_position()
+        saved = dashboard.read_positions()
+        assert [(p["ticker"], p["entry"], p["shares"]) for p in saved] == [("SOXL", 100.93, 28)]
+        assert app.pos_vars["ticker"].get() == ""                         # form cleared
+        pid = saved[0]["id"]
+        assert app.pos.item(pid, "values")[2] == "next scan…"
+        scan.write_json_atomic(dashboard.DASHBOARD_FILE, {"positions": [   # the scanner priced it
+            {"id": pid, "price": 90.43, "change_pct": -10.4, "pnl": -294.0, "held": "8 days 15 h",
+             "alerted": 10, "lean": "against", "error": None}]})
+        app.refresh_once()
+        assert app.pos.item(pid, "values") == ("SOXL", "$100.93", "$90.43", "-10.4%", "−$294", "8 days 15 h",
+                                                "against you", "alerted at −10%")
+        assert app.pos.item(pid, "tags") == ("bear_signal",)
+        app.pos.selection_set(pid)
+        app.remove_positions()
+        assert dashboard.read_positions() == []
+        app.pos_vars["price"].set("12")
+        app.add_position()                                                  # no ticker: nothing saved
+        assert dashboard.read_positions() == [] and "ticker" in app.notice_lbl.cget("text")
+    finally:
+        app.destroy()

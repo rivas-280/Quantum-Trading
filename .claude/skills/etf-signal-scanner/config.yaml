@@ -111,6 +111,16 @@ slack:
   # session ends) and when market data stops / resumes downloading.
   status_messages: true
 
+# ---------------------------------------------------------------- position loss alerts
+# Positions you add in the dashboard's "My positions" box (ticker + price paid)
+# are priced every scan, pre/after-hours included. When one is down
+# loss_alert_pct from what you paid, the scanner posts to Slack with the 4h-lean
+# check; then again every repeat_every_pct further (-20%, -30%...; 0 = once).
+# Nothing is sold automatically.
+positions:
+  loss_alert_pct: 10
+  repeat_every_pct: 10
+
 # ---------------------------------------------------------------- universe
 # underlying = what gets scanned.
 # bull = leveraged funds (TICKER: leverage) to look at on a bullish setup.

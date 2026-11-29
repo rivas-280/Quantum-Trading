@@ -97,6 +97,15 @@ the 4h chart leans against you, upside 2/4 vs downside 0/4", then the numbers.
 It's a filter, not a trade signal: say so, and don't tell the user to buy or sell.
 The same check is the "Check before buying" box in the Windows dashboard.
 
+## Positions and loss alerts
+
+Positions are entered in the Windows dashboard ("My positions": fund, price paid,
+optional shares) and saved in `state/positions.json`. The `--loop` scanner prices
+them every scan and posts to Slack when one is down `positions.loss_alert_pct`
+(default 10%) from the price paid, then every `positions.repeat_every_pct` further.
+`scan.py --positions [--json]` shows them on demand (`--post-slack` also posts any
+new alerts). Never present these as sell instructions: they prompt a decision.
+
 ## Looping
 
 The scanner itself does a single pass; recurring runs come from Claude Code's

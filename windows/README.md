@@ -109,6 +109,13 @@ Double-click **ETF Scanner** on the Desktop to open the dashboard:
   against you (red) or neither (amber), with the numbers. Typing the ETF itself
   (`SPY`) checks a long position. It's a filter to help avoid fighting the 4h chart,
   not a buy signal.
+- **My positions**: when you buy, add the fund, the price you paid and (optionally)
+  the number of shares, then press **Add position**. Every scan the scanner prices it
+  (pre-market and after-hours included) and shows the change, P&L, how long you've
+  held it and which way its 4h chart leans. When a position is down 10% from what
+  you paid it posts a warning to Slack, then again at -20%, -30% and so on.
+  Nothing is sold automatically. When you sell, select it and press **Remove
+  selected (sold)**. The levels are `positions:` in `config.yaml`.
 - **ETFs to scan ▾**: opens a checklist of every ETF in `config.yaml`. Tick the ones
   you care about and press **Apply**. The scanner switches within a few seconds: it
   only scans, and only posts Slack alerts for, the ticked ones, and the table shows
@@ -141,6 +148,8 @@ or resumed. Closing the dashboard doesn't stop the scanner.
 - **Webull data unavailable / Webull data is back**: when the scanner has to fall
   back to Yahoo Finance (with the reason and the fix), and when Webull works again.
 - **ETF scanner paused / resumed**: when you press Pause or Start in the dashboard.
+- **SOXL position down 10.4%**: when a position in **My positions** passes -10% (then -20%, -30%...),
+  with which way its 4h chart leans.
 - **ETF scanner now watching N of 30 ETFs**: when you change the list under **ETFs to scan** in the dashboard.
 - **ETF scanner stopped**: when it's closed normally or uninstalled.
 

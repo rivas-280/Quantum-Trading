@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """ETF Signal Scanner dashboard: a small desktop window that shows whether the
 scanner is running, what it found the last time it checked, and lets you
-start / pause it, run a scan right away, choose which ETFs it scans, or check
-whether the 4h chart leans your way before you buy a fund.
+start / pause it, run a scan right away, choose which ETFs it scans, check
+whether the 4h chart leans your way before you buy a fund, and keep a list of
+the positions you hold so the scanner can warn you (in Slack) when one is down
+10% or more.
 
 The scanning itself (and every Slack post) is done by the background scanner,
 `scan.py --loop --post-slack`, which on Windows runs as the scheduled task
@@ -41,6 +43,7 @@ DASHBOARD_FILE = SKILL_DIR / "state" / "dashboard.json"
 LOG_FILE = SKILL_DIR / "logs" / "scanner.log"
 SCAN_SCRIPT = SKILL_DIR / "scripts" / "scan.py"
 CONFIG_FILE = SKILL_DIR / "config.yaml"
+POSITIONS_FILE = SKILL_DIR / "state" / "positions.json"     # the "My positions" list (read by the scanner)
 WEBULL_LOGIN_FILE = SKILL_DIR / "state" / "webull_login.json"
 WEBULL_TOKEN_FILE = SKILL_DIR / "state" / "webull_token" / "token.txt"
 SOURCE_NAMES = {"webull": "Webull", "yfinance": "Yahoo Finance", "yahoo": "Yahoo Finance", "csv": "CSV files"}
@@ -63,6 +66,76 @@ def read_json(path: Path) -> dict:
         except (OSError, json.JSONDecodeError):
             time.sleep(0.05)       # being replaced this instant; try again
     return {}
+
+
+def write_atomic(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2))
+    for _ in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            time.sleep(0.05)
+    raise OSError(f"Couldn't write {path}")
+
+
+def read_positions() -> list[dict]:
+    return [p for p in (read_json(POSITIONS_FILE).get("positions") or []) if isinstance(p, dict)]
+
+
+def write_positions(positions: list[dict]) -> None:
+    write_atomic(POSITIONS_FILE, {"positions": positions})
+
+
+def parse_position(ticker: str, price: str, shares: str) -> tuple[dict | None, str]:
+    """Validate the My positions form: (position, "") or (None, what's wrong)."""
+    t = ticker.strip().upper()
+    if not t or len(t) > 10 or not all(ch.isalnum() or ch in ".-" for ch in t):
+        return None, "Enter the fund's ticker, e.g. SOXL."
+    try:
+        entry = float(price.strip().lstrip("$").replace(",", ""))
+    except ValueError:
+        entry = 0
+    if entry <= 0:
+        return None, "Enter the price you paid per share, e.g. 45.84."
+    qty = None
+    if shares.strip():
+        try:
+            qty = float(shares.strip().replace(",", ""))
+        except ValueError:
+            qty = 0
+        if qty <= 0:
+            return None, "Shares must be a positive number (or leave it empty)."
+        qty = int(qty) if qty.is_integer() else qty
+    opened = now_et().isoformat(timespec="seconds")
+    return {"id": f"{t}-{opened}", "ticker": t, "entry": entry, "shares": qty, "opened": opened}, ""
+
+
+def position_rows(saved: list[dict], priced: list[dict]) -> list[dict]:
+    """The list you saved, with the scanner's latest prices where it has them."""
+    by_id = {r.get("id"): r for r in priced or []}
+    out = []
+    for p in saved:
+        r = by_id.get(p.get("id"), {})
+        out.append({**p, **{k: r.get(k) for k in ("price", "change_pct", "pnl", "held", "alerted", "lean", "error")}})
+    return out
+
+
+def position_values(r: dict) -> tuple:
+    money = lambda v: f"${v:,.2f}" if isinstance(v, (int, float)) else ""
+    if r.get("error"):
+        now, change = "price unavailable", ""
+    elif r.get("price") is None:
+        now, change = "next scan…", ""
+    else:
+        now, change = money(r["price"]), f"{r['change_pct']:+.1f}%"
+    pnl = r.get("pnl")
+    lean = {"with": "with you", "against": "against you", "neutral": "neutral"}.get(r.get("lean"), "")
+    return (r["ticker"], money(r["entry"]), now, change,
+            (f"+${pnl:,.0f}" if pnl >= 0 else f"−${-pnl:,.0f}") if isinstance(pnl, (int, float)) else "",
+            r.get("held") or "", lean, f"alerted at −{r['alerted']:g}%" if r.get("alerted") else "")
 
 
 def write_control(**changes) -> None:
@@ -313,7 +386,7 @@ class Dashboard(tk.Tk):
     def __init__(self):
         super().__init__()
         self.title("ETF Signal Scanner")
-        self.geometry("1180x820")
+        self.geometry("1180x920")
         self.minsize(900, 520)
         if ICON_FILE.exists():
             try:
@@ -383,6 +456,8 @@ class Dashboard(tk.Tk):
         self.check_head.grid(row=1, column=0, columnspan=4, sticky="w", pady=(6, 0))
         self.check_body = ttk.Label(check, text="", foreground=GREY, justify="left")
         self.check_body.grid(row=2, column=0, columnspan=4, sticky="w")
+        self.check_head.grid_remove()          # shown once there's a result
+        self.check_body.grid_remove()
         check.columnconfigure(3, weight=1)
         self.check_results: queue.Queue = queue.Queue()
         self.checking = None
@@ -402,10 +477,30 @@ class Dashboard(tk.Tk):
         body = ttk.PanedWindow(self, orient="vertical")
         body.pack(fill="both", expand=True, padx=14, pady=(4, 6))
 
+        pos_box = ttk.Labelframe(body, text=" My positions: Slack warns you when one is down 10% or more from what you paid ",
+                                 padding=6)
+        form = ttk.Frame(pos_box)
+        form.pack(fill="x", pady=(0, 6))
+        self.pos_vars = {k: tk.StringVar(self) for k in ("ticker", "price", "shares")}
+        for i, (key, label, width) in enumerate((("ticker", "Fund", 8), ("price", "Price paid $", 10),
+                                                 ("shares", "Shares (optional)", 8))):
+            ttk.Label(form, text=label).grid(row=0, column=2 * i, sticky="w", padx=(0 if i == 0 else 12, 4))
+            entry = ttk.Entry(form, textvariable=self.pos_vars[key], width=width)
+            entry.grid(row=0, column=2 * i + 1, sticky="w")
+            entry.bind("<Return>", lambda e: self.add_position())
+        ttk.Button(form, text="Add position", command=self.add_position).grid(row=0, column=6, padx=(12, 0))
+        self.btn_remove = ttk.Button(form, text="Remove selected (sold)", command=self.remove_positions)
+        self.btn_remove.grid(row=0, column=7, padx=(8, 0))
+        self.pos = self._tree(pos_box, ("ticker", "paid", "now", "change", "pnl", "held", "lean", "alert"),
+                              ("Fund", "Paid", "Now", "Change", "P&L", "Held", "4h chart", "Alert"),
+                              (70, 90, 110, 80, 90, 100, 110, 150), height=4)
+        self.shown_positions = None
+        body.add(pos_box, weight=1)
+
         sig_box = ttk.Labelframe(body, text=" Signals and watches from the last market scan  (double-click for the chart) ", padding=6)
         self.sig = self._tree(sig_box, ("ticker", "setup", "level", "new", "on", "look"),
                               ("Ticker", "Setup", "Level", "New?", "Triggered on", "Look at"),
-                              (80, 90, 80, 60, 300, 420), height=5)
+                              (80, 90, 80, 60, 300, 420), height=3)
         body.add(sig_box, weight=1)
 
         all_box = ttk.Labelframe(body, text=" All ETFs  (double-click one for its candle chart) ", padding=6)
@@ -508,6 +603,8 @@ class Dashboard(tk.Tk):
         self.btn_check.state(["disabled"])
         self.check_head.configure(text=f"Checking {ticker}…", foreground=BLUE)
         self.check_body.configure(text="")
+        self.check_head.grid()
+        self.check_body.grid()
         threading.Thread(target=lambda: self.check_results.put((ticker, *run_check(ticker))), daemon=True).start()
         self.after(100, self._check_done)
 
@@ -525,6 +622,58 @@ class Dashboard(tk.Tk):
         note = (f"Checked {when(checked)}. Uses the last completed regular-hours 4h candle, so it can "
                 "differ from the live 4h column below.") if checked else ""
         self.check_body.configure(text="\n".join(lines[1:] + ([note] if note else [])))
+
+    def add_position(self):
+        pos, problem = parse_position(*(self.pos_vars[k].get() for k in ("ticker", "price", "shares")))
+        if not pos:
+            self.say(problem, RED, 15)
+            return
+        try:
+            write_positions(read_positions() + [pos])
+        except OSError as exc:
+            messagebox.showerror("ETF Scanner", str(exc))
+            return
+        for v in self.pos_vars.values():
+            v.set("")
+        where = ("The scanner prices it within a few seconds and checks it every scan."
+                 if scanner_alive(self.data) else "Prices and alerts start when the scanner is running.")
+        self.say(f"Added {pos['ticker']} at ${pos['entry']:,.2f}. {where}", GREEN, 20)
+        self.refresh_once()
+
+    def remove_positions(self):
+        ids = set(self.pos.selection())
+        saved = read_positions()
+        gone = [p for p in saved if p.get("id") in ids]
+        if not gone:
+            self.say("Select the position(s) you sold in the table first.", AMBER, 10)
+            return
+        names = ", ".join(f"{p['ticker']} (paid ${float(p['entry']):,.2f})" for p in gone)
+        if not messagebox.askyesno("ETF Scanner", f"Remove {names}?\n\nDo this once you've sold it: "
+                                   "the scanner stops watching it."):
+            return
+        try:
+            write_positions([p for p in saved if p.get("id") not in ids])
+        except OSError as exc:
+            messagebox.showerror("ETF Scanner", str(exc))
+            return
+        self.say(f"Removed {names}.", GREY, 10)
+        self.refresh_once()
+
+    def fill_positions(self):
+        rows = position_rows(read_positions(), self.data.get("positions") or [])
+        key = json.dumps(rows, sort_keys=True, default=str)
+        if key == self.shown_positions:
+            return
+        self.shown_positions = key
+        keep = set(self.pos.selection())
+        self.pos.delete(*self.pos.get_children())
+        for r in rows:
+            tag = "bear_signal" if r.get("alerted") else ("watch" if (r.get("change_pct") or 0) < 0 else "plain")
+            self.pos.insert("", "end", iid=r["id"], tags=(tag,), values=position_values(r))
+        self.pos.selection_set([i for i in keep if self.pos.exists(i)])
+        if not rows:
+            self.pos.insert("", "end", iid="__empty__", values=("", "", "No positions yet: add what you buy "
+                                                                "with the form above.", "", "", "", "", ""))
 
     def choose_tickers(self):
         if self.picker is not None and self.picker.winfo_exists():
@@ -722,6 +871,7 @@ class Dashboard(tk.Tk):
             self.notice_lbl.configure(text="")
             self.notice_until = 0
 
+        self.fill_positions()
         if d.get("universe"):
             self.universe = d["universe"]
         self.selection = chosen_tickers(control, self.universe)

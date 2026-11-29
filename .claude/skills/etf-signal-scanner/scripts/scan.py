@@ -1269,6 +1269,147 @@ def entry_check_text(c: dict) -> list[str]:
     return lines
 
 
+# ---------------------------------------------------------------- position loss alerts
+# Positions are entered in the dashboard ("My positions": ticker + price paid)
+# and saved in state/positions.json. Each scan the --loop scanner prices them
+# (extended hours included) and posts to Slack when one is down
+# positions.loss_alert_pct from what you paid, then again every
+# positions.repeat_every_pct further. Nothing is ever sold automatically.
+
+POSITIONS_FILE = SKILL_DIR / "state" / "positions.json"          # written by the dashboard
+POSITION_ALERTS_FILE = SKILL_DIR / "state" / "position_alerts.json"   # written by the scanner
+
+
+def read_positions() -> list[dict]:
+    """[{id, ticker, entry, shares, opened}], skipping anything malformed."""
+    out = []
+    for p in _read_json(POSITIONS_FILE).get("positions") or []:
+        try:
+            entry = float(p["entry"])
+            ticker = str(p["ticker"]).strip().upper()
+        except (KeyError, TypeError, ValueError):
+            continue
+        if ticker and entry > 0:
+            shares = p.get("shares")
+            out.append({"id": str(p.get("id") or f"{ticker}-{p.get('opened', '')}"), "ticker": ticker,
+                        "entry": entry, "shares": float(shares) if isinstance(shares, (int, float)) and shares > 0 else None,
+                        "opened": p.get("opened")})
+    return out
+
+
+def latest_price(cfg: dict, ticker: str) -> tuple[float, str, str]:
+    """(last price, time of that price ISO, source), extended hours included,
+    using the configured data source with the usual Webull fallback."""
+    data_cfg = dict(cfg["data"], include_prepost=True)
+
+    def from_source(source):
+        if source == "webull":
+            import webull_source as wb
+            bars = wb.fetch_bars([ticker], "15m", 40, True).get(ticker.upper())
+        elif source in ("yfinance", "yahoo"):
+            bars = fetch_yfinance(ticker, "15m", "5d", True)
+        else:
+            bars = load_bars(ticker, ["1h"], dict(data_cfg, source=source), None)["1h"]
+        bars = clean_bars(bars) if bars is not None else None
+        if bars is None or bars.empty:
+            raise RuntimeError(f"no recent price for {ticker}")
+        return float(bars.close.iloc[-1]), bars.index[-1].isoformat(), source
+    try:
+        return from_source(data_cfg.get("source", "yfinance"))
+    except Exception:
+        fallback = data_cfg.get("fallback_source")
+        if data_cfg.get("source") != "webull" or not fallback:
+            raise
+        return from_source(fallback)
+
+
+def alert_levels(change_pct: float, first: float, step: float) -> list[float]:
+    """Loss levels reached: change -23% with first 10, step 10 -> [10, 20]."""
+    loss = round(-change_pct, 6)          # 80/100 - 1 is -19.999...%, which must count as -20%
+    if first <= 0 or loss < first:
+        return []
+    if step <= 0:
+        return [first]
+    n = int((loss - first) // step) + 1
+    return [round(first + k * step, 6) for k in range(n)]
+
+
+def _held(opened: str | None, now: dt.datetime) -> str:
+    try:
+        secs = (now - dt.datetime.fromisoformat(opened)).total_seconds()
+    except (TypeError, ValueError):
+        return ""
+    days, hours = int(secs // 86400), int(secs % 86400 // 3600)
+    return f"{days} day{'s' if days != 1 else ''} {hours} h" if days else f"{max(hours, 0)} h"
+
+
+def position_alert_message(p: dict, level: float) -> str:
+    lines = [f":warning: **{p['ticker']} position down {-p['change_pct']:.1f}%** · passed -{level:g}% · "
+             f"paid ${p['entry']:,.2f}, now ${p['price']:,.2f}"
+             + (f" · {p['held']} held" if p.get("held") else "")
+             + (f" · about -${abs(p['pnl']):,.0f}" if p.get("pnl") is not None else "")]
+    c = p.get("check")
+    if c:
+        your_way = "upside" if c["direction"] == "bull" else "downside"
+        other_way = "downside" if c["direction"] == "bull" else "upside"
+        word = {"with": "still leans your way", "against": "leans against you", "neutral": "is neutral"}[c["verdict"]]
+        lines.append(f"{c['underlying']} 4h chart {word} ({your_way} {c['met_with']}/{c['enabled']} vs "
+                     f"{other_way} {c['met_against']}/{c['enabled']}, RSI {_whole(c['rsi14'])}, StochRSI {_whole(c['stoch_k'])})")
+    lines.append("_Time to decide whether to cut it or keep it. Nothing is sold automatically._")
+    return "\n".join(lines)
+
+
+def check_positions(cfg: dict, now: dt.datetime | None = None) -> tuple[list[dict], list[str]]:
+    """Price every position; return (rows for the dashboard, Slack messages for
+    newly crossed loss levels). Alert state lives in position_alerts.json."""
+    now = now or dt.datetime.now(tz=ET)
+    pcfg = cfg.get("positions") or {}
+    first = float(pcfg.get("loss_alert_pct", 10))
+    step = float(pcfg.get("repeat_every_pct", 10))
+    positions = read_positions()
+    sent = {k: v for k, v in _read_json(POSITION_ALERTS_FILE).items()
+            if k in {p["id"] for p in positions}}               # forget positions you removed
+    rows, messages = [], []
+    for p in positions:
+        row = {**p, "price": None, "price_time": None, "change_pct": None, "pnl": None,
+               "held": _held(p["opened"], now), "alerted": max(sent.get(p["id"], {}).get("levels") or [0]) or None,
+               "lean": None, "error": None}
+        try:
+            price, when, _ = latest_price(cfg, p["ticker"])
+            row.update(price=price, price_time=when, change_pct=(price / p["entry"] - 1) * 100)
+            if p["shares"]:
+                row["pnl"] = (price - p["entry"]) * p["shares"]
+        except Exception as exc:
+            row["error"] = f"{type(exc).__name__}: {exc}"[:200]
+            rows.append(row)
+            continue
+        new = [lvl for lvl in alert_levels(row["change_pct"], first, step)
+               if lvl not in (sent.get(p["id"], {}).get("levels") or [])]
+        try:                                   # which way the 4h chart leans for this position
+            row["check"] = entry_check(cfg, p["ticker"], now)
+            row["lean"] = row["check"]["verdict"]
+        except Exception:
+            row["check"] = None
+        if new:
+            messages.append(position_alert_message(row, max(new)))
+            rec = sent.setdefault(p["id"], {"levels": []})
+            rec["levels"] = sorted(set(rec["levels"]) | set(alert_levels(row["change_pct"], first, step)))
+            rec["last_alert"] = now.isoformat(timespec="seconds")
+            row["alerted"] = max(rec["levels"])
+        row.pop("check", None)
+        rows.append(row)
+    write_json_atomic(POSITION_ALERTS_FILE, sent)
+    return rows, messages
+
+
+def positions_signature() -> tuple:
+    try:
+        st = POSITIONS_FILE.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return ()
+
+
 # ---------------------------------------------------------------- dashboard link
 # The --loop scanner and the desktop dashboard (dashboard.py) talk through two
 # small JSON files in state/: the dashboard writes control.json (pause, scan
@@ -1413,6 +1554,7 @@ def run_loop(cfg: dict, args) -> int:
     paused = control["paused"]
     handled = control["scan_now"]          # ignore requests made before this start
     selection = selected_tickers(cfg, control["tickers"])
+    pos_sig = positions_signature()
     status = LoopStatus(cfg, interval, paused)
     status.save(scan_now_handled=handled, tickers=selection)
     slack("start", paused)
@@ -1422,6 +1564,23 @@ def run_loop(cfg: dict, args) -> int:
     if paused:
         print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} Paused from the dashboard; not scanning.",
               file=sys.stderr, flush=True)
+
+    def positions(reason: str) -> None:
+        """Price your positions, post newly crossed loss alerts, show them on the dashboard."""
+        if not read_positions():
+            status.save(positions=[], positions_checked=stamp())
+            return
+        try:
+            rows, msgs = check_positions(cfg)
+        except Exception as exc:
+            print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} position check failed: {exc}", file=sys.stderr, flush=True)
+            return
+        for m in msgs:
+            print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} Position alert: {m.splitlines()[0]}", file=sys.stderr, flush=True)
+            if url:
+                for err in post_to_slack([m], url):
+                    print(f"Slack post failed: {err}", file=sys.stderr, flush=True)
+        status.save(positions=rows, positions_checked=stamp())
 
     def check(force: bool = False) -> None:
         overrides = {}
@@ -1439,6 +1598,7 @@ def run_loop(cfg: dict, args) -> int:
                             message="Outside scan hours; skipped.")
             else:
                 s = scan_summary(scan, forced=force)
+                positions("scan")
                 status.save(state="idle", last_check=stamp(), last_result="scanned", last_scan=s,
                             message=f"{s['tickers_scanned']} ETFs scanned, {s['signal_count']} signal(s), "
                                     f"{s['error_count']} error(s)" + (" (Scan now)" if force else ""))
@@ -1458,6 +1618,10 @@ def run_loop(cfg: dict, args) -> int:
                 status.save(paused=paused)
                 if not paused:
                     next_run = time.time()   # resume -> check right away
+            sig = positions_signature()
+            if sig != pos_sig:                  # positions added / removed in the dashboard
+                pos_sig = sig
+                positions("changed")
             chosen = selected_tickers(cfg, control["tickers"])
             if chosen != selection:
                 selection = chosen
@@ -1513,6 +1677,9 @@ def main(argv=None) -> int:
                    help="log in to the Webull OpenAPI (approve the request in the Webull app), check data access, and exit")
     p.add_argument("--check", metavar="TICKER[,TICKER]",
                    help="before buying: does the 4h chart of each fund's underlying lean your way? (e.g. SOXL,SOXS)")
+    p.add_argument("--positions", action="store_true",
+                   help="price the positions saved from the dashboard, show their loss, and post any new loss alerts "
+                        "(with --post-slack)")
     p.add_argument("--announce", choices=["start", "stop"],
                    help="post the started/stopped status message via the webhook and exit")
     args = p.parse_args(argv)
@@ -1566,6 +1733,28 @@ def main(argv=None) -> int:
                 print("\n".join(entry_check_text(c)) if "error" not in c else f"{c['fund']}: check failed: {c['error']}")
                 print()
         return 1 if failed else 0
+
+    if args.positions:
+        rows, msgs = check_positions(cfg)
+        if args.json:
+            print(json.dumps({"positions": rows, "alerts": msgs}, indent=2, default=str))
+        else:
+            if not rows:
+                print(f"No positions saved (add them in the dashboard's My positions box; file: {POSITIONS_FILE})")
+            for r in rows:
+                if r["error"]:
+                    print(f"{r['ticker']:<6} paid ${r['entry']:,.2f}  price unavailable: {r['error']}")
+                else:
+                    print(f"{r['ticker']:<6} paid ${r['entry']:,.2f}  now ${r['price']:,.2f}  {r['change_pct']:+.1f}%"
+                          + (f"  {r['held']} held" if r["held"] else "")
+                          + (f"  (alerted at -{r['alerted']:g}%)" if r["alerted"] else ""))
+            for m in msgs:
+                print("\n" + m)
+        if args.post_slack and msgs:
+            url = webhook_url()
+            for err in (post_to_slack(msgs, url) if url else ["no webhook URL"]):
+                print(f"Slack post failed: {err}", file=sys.stderr)
+        return 0
 
     if args.announce:
         url, msg = webhook_url(), lifecycle_message(cfg, args.announce, int(cfg.get("interval_minutes", 15)))
