@@ -718,31 +718,76 @@ def _bar_label(t: dict) -> str:
     return label + (" live" if t.get("live") else "")
 
 
+def _whole(v) -> str:
+    return "n/a" if v is None else f"{v:.0f}"
+
+
+def _macd_phrase(mac: dict | None, bull: bool) -> str | None:
+    way = "up" if bull else "down"
+    state = (mac or {}).get("state")
+    if state == "crossed":
+        return f"MACD just crossed {way}"
+    if state == "approaching":
+        return f"MACD about to cross {way}" if mac.get("met") else "MACD turning, not close yet"
+    return {"diverging": "MACD not turning yet", "already_crossed": "MACD crossed earlier"}.get(state)
+
+
+def _timeframe_line(tf: str, t: dict, bull: bool, rsi_len: int) -> str:
+    """One readable line per timeframe: score as check marks, two numbers, and
+    the conditions in plain words (met ones first, then what is missing)."""
+    i, cond = t["indicators"], t["conditions"]
+    checks = ":white_check_mark:" * t["met"] + ":white_large_square:" * (t["enabled"] - t["met"])
+    label = {"SIGNAL": " **SIGNAL**", "WATCH": " watch"}.get(t["level"], "")
+    parts = [f"RSI {_whole(i.get(f'rsi{rsi_len}'))}", f"StochRSI {_whole(i.get('stoch_k'))}"]
+    band, extreme = ("lower", "low") if bull else ("upper", "high")
+    macd = _macd_phrase(t.get("macd"), bull)
+    met, missing = [], []
+    if "macd" in cond and macd:
+        (met if cond["macd"] else missing).append(macd)
+    if cond.get("bollinger"):
+        met.append(f"pierced {band} band")
+    elif "bollinger" in cond and t["level"]:
+        missing.append(f"hasn't pierced {band} band")
+    if t["level"]:   # on near-misses, name the oscillator that is holding it back
+        if cond.get("rsi") is False:
+            missing.insert(0, f"RSI not {extreme} enough")
+        if cond.get("stochrsi") is False:
+            missing.insert(0, f"StochRSI not {extreme} enough")
+    return f"• **{tf}** {checks}{label} · " + " · ".join(parts + met + missing)
+
+
 def alert_message(a: dict, cfg: dict, timeframes: list[str]) -> str:
+    """Slack alert: the answer in the first three lines (what, which chart, which
+    fund), then one line per timeframe, closest setups first. No tables, so it
+    reads the same on a phone and through an incoming webhook."""
     bull = a["direction"] == "bull"
-    rsi_lens = [int(x) for x in cfg["indicators"]["rsi"]["lengths"]]
-    trig = ", ".join(f"{tf}{' (new)' if tf in a['new_triggers'] else ''}" for tf in timeframes if tf in a["triggers"])
-    head = (f"{':chart_with_upwards_trend:' if bull else ':chart_with_downwards_trend:'} "
-            f"**New {'BULLISH' if bull else 'BEARISH'} {a['level']}: {a['ticker']}** "
-            f"({a['name']}) · ${_fmt(a['price'], 2)} · triggered on {trig}")
-    kind = "Leveraged" if bull else "Inverse leveraged"
-    funds = ", ".join(describe_etf(e) for e in a["trade"]) or "none mapped"
-    rows = ["| TF | Status | Lean | RSI " + "/".join(map(str, rsi_lens)) + " | StochRSI K/D | MACD | Bollinger | Bar |",
-            "|---|---|---|---|---|---|---|---|"]
-    for tf in timeframes:
-        t = a["timeframes"].get(tf)
-        if not t:
-            rows.append(f"| {tf} | no data | | | | | | |")
-            continue
-        i = t["indicators"]
-        mark = " ★" if tf in a["triggers"] else ""
-        rows.append(
-            f"| {tf}{mark} | {_status(t)} | {_lean_text(t)} | "
-            + " / ".join(_fmt(i.get(f"rsi{n}")) for n in rsi_lens)
-            + f" | {_fmt(i.get('stoch_k'))} / {_fmt(i.get('stoch_d'))} | {_macd_text(t['macd'], a['direction'], True)} "
-            f"| {_band_text(t, bull)} | {_bar_label(t)} |")
-    return "\n".join([head, f"{kind}: **{funds}**", "", *rows, "",
-                      "_Screening alert from the ETF signal scanner, not financial advice._"])
+    rsi_len = max(int(x) for x in cfg["indicators"]["rsi"]["lengths"])
+    rank = {"SIGNAL": 2, "WATCH": 1, None: 0}
+    shown = [tf for tf in timeframes if a["timeframes"].get(tf)]
+    # headline = the timeframes that just triggered at the alert's level
+    lead = ([tf for tf in shown if tf in a["new_triggers"] and a["triggers"].get(tf) == a["level"]]
+            or [tf for tf in shown if a["triggers"].get(tf) == a["level"]])
+    order = sorted(shown, key=lambda tf: (tf not in lead, -rank[a["timeframes"][tf]["level"]],
+                                          -a["timeframes"][tf]["met"], timeframes.index(tf)))
+    head = (f"{':large_green_circle:' if bull else ':red_circle:'} **{a['ticker']} · potential "
+            f"{'upside' if bull else 'downside'}** · {a['name']} · ${_fmt(a['price'], 2)}")
+    what = "Signal" if a["level"] == "SIGNAL" else "Watch"
+    if lead:
+        first = a["timeframes"][lead[0]]
+        charts = lead[0] if len(lead) == 1 else ", ".join(lead[:-1]) + " and " + lead[-1]
+        where = (f"**{what} on the {charts} chart{'s' if len(lead) > 1 else ''}** "
+                 f"({first['met']} of {first['enabled']} conditions)")
+    else:
+        where = f"**{what}**"
+    kind = "leveraged" if bull else "inverse leveraged"
+    if a["trade"]:
+        funds = ", ".join(f"**{e['ticker']}** (" + (f"{abs(e['leverage']):g}x " if e.get("leverage") else "") + f"{e['type']})"
+                          for e in a["trade"])
+        fund_line = f"Fund{'s' if len(a['trade']) > 1 else ''} to look at: {funds}"
+    else:
+        fund_line = f"No {kind} fund mapped for {a['ticker']}"
+    lines = [_timeframe_line(tf, a["timeframes"][tf], bull, rsi_len) for tf in order]
+    return "\n".join([head, where, fund_line, "", *lines, "", "_Screening alert, not financial advice._"])
 
 
 def build_notification(scan: dict, cfg: dict) -> dict | None:

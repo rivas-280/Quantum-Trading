@@ -267,15 +267,52 @@ def test_notification_shows_all_timeframes_and_labels(cfg, tmp_path, monkeypatch
     note = scan.build_notification(s, cfg)
     assert note["channel_id"] == "C0CF5LJJTTP" and note["count"] == 1
     msg = note["messages"][0]
-    assert "BULLISH SIGNAL: SOXX" in msg and "triggered on 1h, 2h (new)" in msg
-    assert "Leveraged: **SOXL (3x leveraged)**" in msg
-    for tf in ("| 1h ★ |", "| 2h ★ |", "| 4h |", "| 1d |", "▲ upside"):
-        assert tf in msg
-    assert "13:30 live" in msg
+    lines = msg.split("\n")
+    # the answer comes first: what, which chart, which fund
+    assert lines[0] == ":large_green_circle: **SOXX · potential upside** · Semiconductors · $212.34"
+    assert lines[1] == "**Signal on the 2h chart** (4 of 4 conditions)"
+    assert lines[2] == "Fund to look at: **SOXL** (3x leveraged)"
+    # then one line per timeframe, the triggered one first, closest setups next
+    rows = [ln for ln in lines if ln.startswith("• ")]
+    assert [ln.split("**")[1] for ln in rows] == ["2h", "1h", "4h", "1d"]
+    ok, no = ":white_check_mark:", ":white_large_square:"
+    assert rows[0] == (f"• **2h** {ok * 4} **SIGNAL** · RSI 28 · StochRSI 8 · "
+                       "MACD about to cross up · pierced lower band")
+    assert rows[1] == (f"• **1h** {ok * 3}{no} watch · RSI 28 · StochRSI 8 · "
+                       "MACD about to cross up · hasn't pierced lower band")
+    assert rows[2].startswith(f"• **4h** {no * 4} · RSI 28 · StochRSI 8")
+    assert "|" not in msg and "```" not in scan.to_slack_mrkdwn(msg)       # no tables
+    assert scan.to_slack_mrkdwn(msg).startswith(":large_green_circle: *SOXX · potential upside*")
     s = run_state(cfg, {"1h": ("WATCH", 3), "2h": ("SIGNAL", 4), "4h": (None, 0), "1d": (None, 0)}, 30)
     assert scan.build_notification(s, cfg) is None                       # already posted
     cfg["slack"]["enabled"] = False
     assert scan.build_notification(s, cfg) is None
+
+
+def test_alert_message_bearish_watch_and_missing_conditions(cfg):
+    def tf(level, met, cond, macd_state, macd_met):
+        return {"level": level, "met": met, "enabled": 4, "conditions": cond,
+                "macd": {"state": macd_state, "met": macd_met, "bars_to_cross": 1.0, "bars_since_cross": 0},
+                "indicators": {"rsi7": 81.2, "rsi14": 74.6, "stoch_k": 96.4}}
+    all_met = {"rsi": True, "stochrsi": True, "macd": True, "bollinger": True}
+    a = {"ticker": "QQQ", "name": "Nasdaq-100", "direction": "bear", "level": "WATCH", "price": 650.0,
+         "triggers": {"1h": "WATCH", "4h": "WATCH"}, "new_triggers": ["1h", "4h"],
+         "trade": [{"ticker": "SQQQ", "leverage": -3.0, "type": "inverse leveraged"},
+                   {"ticker": "QID", "leverage": -2.0, "type": "inverse leveraged"}],
+         "timeframes": {"1h": tf("WATCH", 3, {**all_met, "rsi": False}, "crossed", True),
+                        "4h": tf("WATCH", 3, {**all_met, "macd": False}, "diverging", False),
+                        "1d": tf(None, 1, {"rsi": False, "stochrsi": True, "macd": False, "bollinger": False},
+                                 "already_crossed", False)}}
+    msg = scan.alert_message(a, cfg, ["1h", "2h", "4h", "1d"])
+    assert ":red_circle: **QQQ · potential downside** · Nasdaq-100 · $650.00" in msg
+    assert "**Watch on the 1h and 4h charts** (3 of 4 conditions)" in msg
+    assert "Funds to look at: **SQQQ** (3x inverse leveraged), **QID** (2x inverse leveraged)" in msg
+    assert "watch · RSI 75 · StochRSI 96 · MACD just crossed down · pierced upper band · RSI not high enough" in msg
+    assert "watch · RSI 75 · StochRSI 96 · pierced upper band · MACD not turning yet" in msg
+    assert msg.split("\n")[-3].endswith("· RSI 75 · StochRSI 96 · MACD crossed earlier")   # 1d: short, no level
+    assert "**2h**" not in msg                                                              # no data for 2h
+    a["trade"] = []
+    assert "No inverse leveraged fund mapped for QQQ" in scan.alert_message(a, cfg, ["1h", "4h", "1d"])
 
 
 # ---------------------------------------------------------------- end to end (offline)
