@@ -47,6 +47,8 @@ SKILL_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = SKILL_DIR / "config.yaml"
 STATE_FILE = SKILL_DIR / "state" / "last_scan.json"
 STATUS_FILE = SKILL_DIR / "state" / "status.json"
+CONTROL_FILE = SKILL_DIR / "state" / "control.json"      # written by the dashboard: pause / scan now
+DASHBOARD_FILE = SKILL_DIR / "state" / "dashboard.json"  # written by --loop: heartbeat + last check
 WEBHOOK_FILE = SKILL_DIR / "slack_webhook_url.txt"   # git-ignored; or set SLACK_WEBHOOK_URL
 ET = ZoneInfo("America/New_York")
 SESSION_OPEN = dt.time(9, 30)        # regular trading hours
@@ -498,10 +500,25 @@ def configured_timeframes(data_cfg: dict) -> list[str]:
     return list(dict.fromkeys(tfs))
 
 
-def load_bars(ticker: str, timeframes: list[str], data_cfg: dict, session) -> dict[str, pd.DataFrame]:
-    """Download each needed interval once and build every timeframe from it."""
+def load_bars(ticker: str, timeframes: list[str], data_cfg: dict, session,
+              prefetched: dict | None = None) -> dict[str, pd.DataFrame]:
+    """Download each needed interval once and build every timeframe from it.
+    With source: webull every timeframe is Webull's own candle series
+    (`prefetched` = {timeframe: {TICKER: bars}} from one batched download)."""
     source = data_cfg.get("source", "yfinance")
     prepost = bool(data_cfg.get("include_prepost", False))
+    if source == "webull":
+        import webull_source as wb
+        out = {}
+        for tf in timeframes:
+            got = (prefetched or {}).get(tf)
+            if got is None:
+                got = wb.fetch_bars([ticker], tf, int(data_cfg.get("webull_bars", 600)), prepost)
+            bars = got.get(ticker.upper())
+            if bars is None or bars.empty:
+                raise RuntimeError(f"Webull returned no {tf} candles")
+            out[tf] = clean_bars(bars)
+        return out
     ranges = data_cfg.get("history_range", "auto")
     anchor = session_hours(data_cfg)[0]
     if source == "csv":
@@ -530,22 +547,52 @@ def load_bars(ticker: str, timeframes: list[str], data_cfg: dict, session) -> di
     return out
 
 
+def prefetch_webull(tickers: list[str], timeframes: list[str], data_cfg: dict) -> tuple[dict | None, str | None]:
+    """Download every ticker's candles from Webull in a few batched requests.
+    Returns ({timeframe: {TICKER: bars}}, None), or (None, why it failed)."""
+    try:
+        import webull_source as wb
+    except ImportError as exc:                    # SDK missing
+        return None, f"{type(exc).__name__}: {exc}"
+    try:
+        count = int(data_cfg.get("webull_bars", 600))
+        prepost = bool(data_cfg.get("include_prepost", False))
+        return {tf: wb.fetch_bars(tickers, tf, count, prepost) for tf in timeframes}, None
+    except wb.WebullError as exc:
+        return None, str(exc)
+    except Exception as exc:                      # unexpected response layout etc.
+        wb.reset_client()
+        return None, f"{type(exc).__name__}: {exc}"
+
+
 def run_scan(cfg: dict, only: set[str] | None, now: dt.datetime) -> dict:
     data_cfg = cfg["data"]
     timeframes = configured_timeframes(data_cfg)
     need = min_bars_needed(cfg["indicators"])
     closed_only = bool(data_cfg.get("closed_bars_only", False))
     session_close = session_hours(data_cfg)[1]
+    targets = build_targets(cfg, only)
+    requested = data_cfg.get("source", "yfinance")
+    prefetched, source_error = None, None
+    if requested == "webull":
+        prefetched, source_error = prefetch_webull([t["ticker"] for t in targets], timeframes, data_cfg)
+        if source_error:
+            fallback = data_cfg.get("fallback_source")
+            if not fallback:
+                raise RuntimeError(f"Webull data unavailable: {source_error}")
+            print(f"{now.astimezone(ET):%Y-%m-%d %H:%M} Webull data unavailable ({source_error}); "
+                  f"using {fallback} for this scan.", file=sys.stderr, flush=True)
+            data_cfg = {**data_cfg, "source": fallback}
     session = None
     if data_cfg.get("source", "yfinance") == "yahoo":
         import requests
         session = requests.Session()
 
     results, errors = [], []
-    for target in build_targets(cfg, only):
+    for target in targets:
         t = target["ticker"]
         try:
-            per_tf = load_bars(t, timeframes, data_cfg, session)
+            per_tf = load_bars(t, timeframes, data_cfg, session, prefetched)
         except SystemExit:
             raise
         except Exception as exc:
@@ -575,6 +622,8 @@ def run_scan(cfg: dict, only: set[str] | None, now: dt.datetime) -> dict:
         "timeframes": timeframes,
         "session": "extended (04:00-20:00 ET)" if data_cfg.get("include_prepost") else "regular (09:30-16:00 ET)",
         "source": data_cfg.get("source", "yfinance"),
+        "requested_source": requested,
+        "source_error": source_error,
         "tickers_scanned": len(results),
         "errors": errors,
         "results": results,
@@ -941,6 +990,17 @@ def update_status(now: dt.datetime, cfg: dict, scan: dict | None) -> list[str]:
             msgs.append(f":white_check_mark: **ETF scanner market data is back** · {now_et:%H:%M} ET, "
                         f"{scan['tickers_scanned']} of {total} ETFs scanned.")
             st["outage"] = False
+        if scan.get("requested_source") == "webull":
+            err = scan.get("source_error")
+            if err and not st.get("webull_down"):
+                msgs.append(
+                    f":warning: **Webull data unavailable** · {now_et:%H:%M} ET: {err[:300]}. "
+                    f"Scanning with {scan.get('source', 'the backup source')} data until it's fixed; "
+                    "this posts again when Webull data is back.")
+                st["webull_down"] = True
+            elif not err and st.get("webull_down"):
+                msgs.append(f":white_check_mark: **Webull data is back** · {now_et:%H:%M} ET; scanning with Webull again.")
+                st["webull_down"] = False
         st.update(running=True, last_scan=scan["scanned_at"])
     STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
     STATUS_FILE.write_text(json.dumps(st, indent=2))
@@ -1044,16 +1104,25 @@ def deliver(scan: dict, args) -> None:
         print(f"Slack post failed: {e}", file=sys.stderr, flush=True)
 
 
-def lifecycle_message(cfg: dict, event: str, interval: int) -> str | None:
+def lifecycle_message(cfg: dict, event: str, interval: int, paused: bool = False) -> str | None:
     slack = cfg.get("slack") or {}
     if not (slack.get("enabled") and slack.get("status_messages", True)):
         return None
     now = dt.datetime.now(tz=ET)
     host = socket.gethostname()
     hours = "04:00-20:00 ET" if cfg["data"].get("include_prepost") else "09:30-16:00 ET"
+    if event == "start" and paused:
+        return (f":double_vertical_bar: **ETF scanner started, but paused** on {host} · {now:%a %b %d %H:%M} ET · "
+                "it was paused from the dashboard; press Start there to resume scanning.")
     if event == "start":
         return (f":arrow_forward: **ETF scanner started** on {host} · {now:%a %b %d %H:%M} ET · "
                 f"scanning every {interval} min during {hours}.")
+    if event == "pause":
+        return (f":double_vertical_bar: **ETF scanner paused** on {host} · {now:%a %b %d %H:%M} ET, "
+                "from the dashboard. No scans or alerts until it's started again.")
+    if event == "resume":
+        return (f":arrow_forward: **ETF scanner resumed** on {host} · {now:%a %b %d %H:%M} ET, "
+                f"from the dashboard · scanning every {interval} min during {hours}.")
     return (f":octagonal_sign: **ETF scanner stopped** on {host} · {now:%a %b %d %H:%M} ET "
             "(the program was closed). No scans or alerts until it starts again.")
 
@@ -1076,6 +1145,170 @@ def emit(scan: dict, cfg: dict, args) -> None:
         print(format_text(scan, cfg, args.all), flush=True)
 
 
+# ---------------------------------------------------------------- dashboard link
+# The --loop scanner and the desktop dashboard (dashboard.py) talk through two
+# small JSON files in state/: the dashboard writes control.json (pause, scan
+# now) and the scanner writes dashboard.json (heartbeat, last check, results).
+
+POLL_SECONDS = 5          # how often --loop checks control.json between scans
+HEARTBEAT_SECONDS = 30    # how often --loop refreshes dashboard.json while idle
+
+
+def write_json_atomic(path: Path, data: dict) -> None:
+    """Write via a temp file + rename so a reader never sees half a file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+    tmp.write_text(json.dumps(data, indent=2, default=str))
+    for _ in range(20):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:     # Windows: the reader has it open this instant
+            time.sleep(0.05)
+    tmp.unlink(missing_ok=True)
+
+
+def read_control() -> dict:
+    c = _read_json(CONTROL_FILE)
+    return {"paused": bool(c.get("paused", False)), "scan_now": c.get("scan_now")}
+
+
+def scan_summary(scan: dict, forced: bool = False) -> dict:
+    """The parts of a scan the dashboard shows: per-ticker, per-timeframe
+    level/lean, the alerts and the errors."""
+    alerts: dict[str, list] = {}
+    for a in scan.get("alerts", []):
+        alerts.setdefault(a["ticker"], []).append({
+            "direction": a["direction"], "level": a["level"], "new": a["new"],
+            "triggers": a["triggers"], "funds": [describe_etf(e) for e in a["trade"]]})
+    rows = []
+    for r in scan["results"]:
+        tfs = {}
+        for tf, res in r["timeframes"].items():
+            tfs[tf] = {"bull": res["bull"]["level"], "bull_met": res["bull"]["met"],
+                       "bear": res["bear"]["level"], "bear_met": res["bear"]["met"],
+                       "enabled": res["bull"]["enabled"], "lean": lean(res)["side"],
+                       "live": bool(res.get("live"))}
+        rows.append({"ticker": r["ticker"], "name": r.get("name", r["ticker"]), "price": r.get("price"),
+                     "trade_bull": [describe_etf(e) for e in r.get("trade_bull", [])],
+                     "trade_bear": [describe_etf(e) for e in r.get("trade_bear", [])],
+                     "timeframes": tfs, "alerts": alerts.get(r["ticker"], [])})
+    return {"scanned_at": scan["scanned_at"], "forced": forced, "timeframes": scan["timeframes"],
+            "session": scan.get("session"), "tickers_scanned": scan["tickers_scanned"],
+            "source": scan.get("source"), "requested_source": scan.get("requested_source"),
+            "source_error": scan.get("source_error"),
+            "alert_count": len(scan.get("alerts", [])),
+            "signal_count": sum(1 for a in scan.get("alerts", []) if a["level"] == "SIGNAL"),
+            "posted": scan.get("posted", 0),
+            "errors": scan["errors"][:50], "error_count": len(scan["errors"]), "rows": rows}
+
+
+class LoopStatus:
+    """dashboard.json, kept up to date by the --loop scanner."""
+
+    def __init__(self, cfg: dict, interval: int, paused: bool):
+        previous = _read_json(DASHBOARD_FILE)
+        now = dt.datetime.now(tz=ET).isoformat(timespec="seconds")
+        self.data = {
+            "pid": os.getpid(), "host": socket.gethostname(), "started_at": now,
+            "interval_minutes": interval,
+            "hours": "04:00-20:00 ET" if cfg["data"].get("include_prepost") else "09:30-16:00 ET",
+            "slack_webhook": bool(webhook_url()), "paused": paused, "state": "idle",
+            "last_check": None, "last_result": None, "message": None, "next_check": None,
+            "last_scan": previous.get("last_scan"),       # keep showing results across restarts
+            "scan_now_handled": None, "stopped_at": None,
+        }
+        self.saved = 0.0
+
+    def save(self, **changes) -> None:
+        self.data.update(changes)
+        self.data["heartbeat"] = dt.datetime.now(tz=ET).isoformat(timespec="seconds")
+        try:
+            write_json_atomic(DASHBOARD_FILE, self.data)
+        except OSError as exc:
+            print(f"Couldn't update {DASHBOARD_FILE.name}: {exc}", file=sys.stderr, flush=True)
+        self.saved = time.monotonic()
+
+
+def run_loop(cfg: dict, args) -> int:
+    interval = int(args.interval or cfg.get("interval_minutes", 15))
+    align = bool(cfg.get("align_to_bar_close", True))
+    delay = int(cfg.get("post_close_delay_seconds", 20))
+    print(f"Looping every {interval} min (Ctrl-C to stop)", file=sys.stderr, flush=True)
+    url = webhook_url() if args.post_slack else None
+
+    def slack(event: str, paused: bool = False) -> None:
+        msg = lifecycle_message(cfg, event, interval, paused)
+        if url and msg:
+            for err in post_to_slack([msg], url):
+                print(f"Slack post failed: {err}", file=sys.stderr, flush=True)
+
+    def stamp() -> str:
+        return dt.datetime.now(tz=ET).isoformat(timespec="seconds")
+
+    control = read_control()
+    paused = control["paused"]
+    handled = control["scan_now"]          # ignore requests made before this start
+    status = LoopStatus(cfg, interval, paused)
+    status.save(scan_now_handled=handled)
+    slack("start", paused)
+    if paused:
+        print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} Paused from the dashboard; not scanning.",
+              file=sys.stderr, flush=True)
+
+    def check(force: bool = False) -> None:
+        run_args = argparse.Namespace(**{**vars(args), "force": True}) if force else args
+        status.save(state="scanning", scan_started=stamp())
+        try:
+            scan = scan_once(cfg, run_args)
+            emit(scan, cfg, args)
+            if scan.get("status") == "market_closed":
+                status.save(state="idle", last_check=stamp(), last_result="market_closed",
+                            message="Outside scan hours; skipped.")
+            else:
+                s = scan_summary(scan, forced=force)
+                status.save(state="idle", last_check=stamp(), last_result="scanned", last_scan=s,
+                            message=f"{s['tickers_scanned']} ETFs scanned, {s['signal_count']} signal(s), "
+                                    f"{s['error_count']} error(s)" + (" (Scan now)" if force else ""))
+        except Exception as exc:
+            print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} scan failed: {exc}", file=sys.stderr, flush=True)
+            status.save(state="idle", last_check=stamp(), last_result="failed", message=str(exc)[:300])
+
+    next_run = time.time()                  # first check straight away
+    try:
+        while True:
+            control = read_control()
+            if control["paused"] != paused:
+                paused = control["paused"]
+                print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} "
+                      f"{'Paused' if paused else 'Resumed'} from the dashboard.", file=sys.stderr, flush=True)
+                slack("pause" if paused else "resume")
+                status.save(paused=paused)
+                if not paused:
+                    next_run = time.time()   # resume -> check right away
+            if control["scan_now"] and control["scan_now"] != handled:
+                handled = control["scan_now"]
+                print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} Scan requested from the dashboard.",
+                      file=sys.stderr, flush=True)
+                check(force=True)
+                status.save(scan_now_handled=handled)
+            if time.time() >= next_run:
+                if paused:
+                    status.save(last_check=stamp(), last_result="paused",
+                                message="Paused from the dashboard; skipped.")
+                else:
+                    check()
+                next_run = time.time() + seconds_until_next_run(dt.datetime.now(tz=ET), interval, align, delay)
+                status.save(next_check=dt.datetime.fromtimestamp(next_run, tz=ET).isoformat(timespec="seconds"))
+            elif time.monotonic() - status.saved >= HEARTBEAT_SECONDS:
+                status.save()
+            time.sleep(max(0.2, min(POLL_SECONDS, next_run - time.time())))
+    except KeyboardInterrupt:
+        status.save(state="stopped", stopped_at=stamp())
+        slack("stop")
+        return 0
+
+
 def main(argv=None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--config", type=Path, default=DEFAULT_CONFIG)
@@ -1093,6 +1326,8 @@ def main(argv=None) -> int:
                    help="post alerts/status straight to a Slack incoming webhook "
                         "(SLACK_WEBHOOK_URL or slack_webhook_url.txt) instead of via Claude")
     p.add_argument("--test-slack", action="store_true", help="post one test message via the webhook and exit")
+    p.add_argument("--webull-login", action="store_true",
+                   help="log in to the Webull OpenAPI (approve the request in the Webull app), check data access, and exit")
     p.add_argument("--announce", choices=["start", "stop"],
                    help="post the started/stopped status message via the webhook and exit")
     args = p.parse_args(argv)
@@ -1118,6 +1353,19 @@ def main(argv=None) -> int:
         print("\n".join(errs) or "Test message posted.", file=sys.stderr if errs else sys.stdout)
         return 1 if errs else 0
 
+    if args.webull_login:
+        import webull_source as wb
+        print("Requesting a Webull OpenAPI login. If asked, approve it in the Webull app "
+              f"(waiting up to {wb.LOGIN_TOKEN_WAIT // 60} min)...", flush=True)
+        result = wb.login()
+        result["at"] = dt.datetime.now(tz=ET).isoformat(timespec="seconds")
+        exp = wb.token_expiry()
+        result["token_expires"] = exp.isoformat(timespec="seconds") if exp else None
+        write_json_atomic(SKILL_DIR / "state" / "webull_login.json", result)
+        print(("Webull: " if result["ok"] else "Webull problem: ") + result["message"]
+              + (f" (login valid until {exp:%a %b %d})" if result["ok"] and exp else ""), flush=True)
+        return 0 if result["ok"] else 1
+
     if args.announce:
         url, msg = webhook_url(), lifecycle_message(cfg, args.announce, int(cfg.get("interval_minutes", 15)))
         if url and msg:
@@ -1130,26 +1378,7 @@ def main(argv=None) -> int:
         emit(scan_once(cfg, args), cfg, args)
         return 0
 
-    interval = int(args.interval or cfg.get("interval_minutes", 15))
-    align = bool(cfg.get("align_to_bar_close", True))
-    delay = int(cfg.get("post_close_delay_seconds", 20))
-    print(f"Looping every {interval} min (Ctrl-C to stop)", file=sys.stderr, flush=True)
-    url = webhook_url() if args.post_slack else None
-    start_msg = lifecycle_message(cfg, "start", interval)
-    if url and start_msg:
-        post_to_slack([start_msg], url)
-    try:
-        while True:
-            try:
-                emit(scan_once(cfg, args), cfg, args)
-            except Exception as exc:
-                print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} scan failed: {exc}", file=sys.stderr, flush=True)
-            time.sleep(seconds_until_next_run(dt.datetime.now(tz=ET), interval, align, delay))
-    except KeyboardInterrupt:
-        stop_msg = lifecycle_message(cfg, "stop", interval)
-        if url and stop_msg:
-            post_to_slack([stop_msg], url)
-        return 0
+    return run_loop(cfg, args)
 
 
 if __name__ == "__main__":
