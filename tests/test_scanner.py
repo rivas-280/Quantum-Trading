@@ -1078,3 +1078,40 @@ def test_dashboard_positions(cfg, tmp_path, monkeypatch):
         assert dashboard.read_positions() == [] and "ticker" in app.notice_lbl.cget("text")
     finally:
         app.destroy()
+
+
+# ---------------------------------------------------------------- backtest
+
+def test_backtest_simulate_entry_exit_and_stop():
+    import backtest
+    idx = pd.date_range("2026-11-02 09:30", periods=30, freq="h", tz=ET)
+    fund = pd.DataFrame({"open": 100.0, "close": 100.0}, index=idx)
+    fund.loc[idx[5:], "close"] = 95.0
+    fund.loc[idx[8:], "close"] = 89.0                 # -11% on the 9th candle after entry
+    sim = backtest.simulate(fund, idx[1] - pd.Timedelta(minutes=1), {"4 h": 4, "1 day": 7}, 21)
+    assert sim["entry_time"] == idx[1] and sim["entry"] == 100.0      # next candle's open, never the signal candle
+    assert sim["ret 4 h"] == 0.0 and sim["ret 1 day"] == pytest.approx(-0.05)
+    assert sim["ret stop/3d"] == pytest.approx(-0.11) and sim["exit"] == "stop -10%"
+    calm = fund.assign(close=101.0)
+    s2 = backtest.simulate(calm, idx[0], {"4 h": 4}, 21)
+    assert s2["exit"] == "3 days" and s2["ret stop/3d"] == pytest.approx(0.01)
+    assert backtest.simulate(fund, idx[-1] + pd.Timedelta(hours=2), {"4 h": 4}, 21) is None   # no later candle
+    assert np.isnan(backtest.simulate(fund, idx[-3], {"4 h": 4}, 21)["ret 4 h"])              # not enough candles left
+
+
+def test_backtest_walk_has_no_lookahead(cfg):
+    import backtest
+    rng = np.random.default_rng(3)
+    idx = pd.date_range("2026-01-02 09:30", periods=400, freq="h", tz=ET)
+    close = 100 * np.exp(np.cumsum(rng.normal(0, 0.01, len(idx))))
+    bars = pd.DataFrame({"open": close, "high": close * 1.004, "low": close * 0.996, "close": close, "volume": 1.0},
+                        index=idx)
+    triggers, lean = backtest.walk(cfg, bars, "1h", None)
+    assert backtest.verify_no_lookahead(cfg, bars, "1h", 40, rng) == 40
+    # changing the future must not change any earlier trigger
+    cut = 300
+    later = bars.copy()
+    later.iloc[cut:, :4] *= 1.5
+    early = [t for t in triggers if t["candle"] < idx[cut]]
+    assert early == [t for t in backtest.walk(cfg, later, "1h", None)[0] if t["candle"] < idx[cut]]
+    assert all(t["signal_time"] > t["candle"] for t in triggers)       # acted on at the candle's close
