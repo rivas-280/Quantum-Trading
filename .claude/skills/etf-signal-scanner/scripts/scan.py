@@ -47,7 +47,7 @@ SKILL_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = SKILL_DIR / "config.yaml"
 STATE_FILE = SKILL_DIR / "state" / "last_scan.json"
 STATUS_FILE = SKILL_DIR / "state" / "status.json"
-CONTROL_FILE = SKILL_DIR / "state" / "control.json"      # written by the dashboard: pause / scan now
+CONTROL_FILE = SKILL_DIR / "state" / "control.json"      # written by the dashboard: pause / scan now / tickers
 DASHBOARD_FILE = SKILL_DIR / "state" / "dashboard.json"  # written by --loop: heartbeat + last check
 WEBHOOK_FILE = SKILL_DIR / "slack_webhook_url.txt"   # git-ignored; or set SLACK_WEBHOOK_URL
 ET = ZoneInfo("America/New_York")
@@ -1148,7 +1148,8 @@ def emit(scan: dict, cfg: dict, args) -> None:
 # ---------------------------------------------------------------- dashboard link
 # The --loop scanner and the desktop dashboard (dashboard.py) talk through two
 # small JSON files in state/: the dashboard writes control.json (pause, scan
-# now) and the scanner writes dashboard.json (heartbeat, last check, results).
+# now, which ETFs to scan) and the scanner writes dashboard.json (heartbeat,
+# last check, results).
 
 POLL_SECONDS = 5          # how often --loop checks control.json between scans
 HEARTBEAT_SECONDS = 30    # how often --loop refreshes dashboard.json while idle
@@ -1170,7 +1171,43 @@ def write_json_atomic(path: Path, data: dict) -> None:
 
 def read_control() -> dict:
     c = _read_json(CONTROL_FILE)
-    return {"paused": bool(c.get("paused", False)), "scan_now": c.get("scan_now")}
+    tickers = c.get("tickers")
+    if isinstance(tickers, list):
+        tickers = sorted({str(t).strip().upper() for t in tickers if str(t).strip()}) or None
+    else:
+        tickers = None
+    return {"paused": bool(c.get("paused", False)), "scan_now": c.get("scan_now"), "tickers": tickers}
+
+
+def universe_tickers(cfg: dict) -> list[dict]:
+    """Every ticker the config scans, in config order: [{ticker, name}, ...]."""
+    return [{"ticker": t["ticker"], "name": t["name"]} for t in build_targets(cfg, None)]
+
+
+def selected_tickers(cfg: dict, chosen) -> list[str] | None:
+    """The tickers picked in the dashboard, limited to ones still in the config
+    and kept in config order. None means "scan everything": nothing chosen,
+    everything chosen, or none of the chosen tickers exist any more."""
+    if not chosen:
+        return None
+    wanted = {str(t).strip().upper() for t in chosen}
+    universe = [u["ticker"] for u in universe_tickers(cfg)]
+    keep = [t for t in universe if t in wanted]
+    return keep if keep and len(keep) < len(universe) else None
+
+
+def selection_message(cfg: dict, selection: list[str] | None) -> str | None:
+    slack = cfg.get("slack") or {}
+    if not (slack.get("enabled") and slack.get("status_messages", True)):
+        return None
+    now = dt.datetime.now(tz=ET)
+    total = len(universe_tickers(cfg))
+    if not selection:
+        return (f":ballot_box_with_check: **ETF scanner now watching all {total} ETFs** · {now:%a %b %d %H:%M} ET, "
+                "changed in the dashboard.")
+    return (f":ballot_box_with_check: **ETF scanner now watching {len(selection)} of {total} ETFs** · "
+            f"{now:%a %b %d %H:%M} ET, chosen in the dashboard: {', '.join(selection)}. "
+            "No alerts for the others.")
 
 
 def scan_summary(scan: dict, forced: bool = False) -> dict:
@@ -1214,6 +1251,8 @@ class LoopStatus:
             "interval_minutes": interval,
             "hours": "04:00-20:00 ET" if cfg["data"].get("include_prepost") else "09:30-16:00 ET",
             "slack_webhook": bool(webhook_url()), "paused": paused, "state": "idle",
+            "tickers": None,                              # dashboard's choice; None = all
+            "universe": universe_tickers(cfg),            # what the dashboard's dropdown lists
             "last_check": None, "last_result": None, "message": None, "next_check": None,
             "last_scan": previous.get("last_scan"),       # keep showing results across restarts
             "scan_now_handled": None, "stopped_at": None,
@@ -1249,15 +1288,24 @@ def run_loop(cfg: dict, args) -> int:
     control = read_control()
     paused = control["paused"]
     handled = control["scan_now"]          # ignore requests made before this start
+    selection = selected_tickers(cfg, control["tickers"])
     status = LoopStatus(cfg, interval, paused)
-    status.save(scan_now_handled=handled)
+    status.save(scan_now_handled=handled, tickers=selection)
     slack("start", paused)
+    if selection:
+        print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} Scanning only the {len(selection)} tickers chosen in the "
+              f"dashboard: {', '.join(selection)}", file=sys.stderr, flush=True)
     if paused:
         print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} Paused from the dashboard; not scanning.",
               file=sys.stderr, flush=True)
 
     def check(force: bool = False) -> None:
-        run_args = argparse.Namespace(**{**vars(args), "force": True}) if force else args
+        overrides = {}
+        if force:
+            overrides["force"] = True
+        if selection:                       # the dashboard's choice wins over --tickers
+            overrides["tickers"] = ",".join(selection)
+        run_args = argparse.Namespace(**{**vars(args), **overrides}) if overrides else args
         status.save(state="scanning", scan_started=stamp())
         try:
             scan = scan_once(cfg, run_args)
@@ -1286,6 +1334,17 @@ def run_loop(cfg: dict, args) -> int:
                 status.save(paused=paused)
                 if not paused:
                     next_run = time.time()   # resume -> check right away
+            chosen = selected_tickers(cfg, control["tickers"])
+            if chosen != selection:
+                selection = chosen
+                print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} Tickers changed from the dashboard: "
+                      f"{', '.join(selection) if selection else 'all'}", file=sys.stderr, flush=True)
+                msg = selection_message(cfg, selection)
+                if url and msg:
+                    for err in post_to_slack([msg], url):
+                        print(f"Slack post failed: {err}", file=sys.stderr, flush=True)
+                status.save(tickers=selection)
+                next_run = time.time()       # apply it straight away (within scan hours)
             if control["scan_now"] and control["scan_now"] != handled:
                 handled = control["scan_now"]
                 print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} Scan requested from the dashboard.",

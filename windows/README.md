@@ -103,6 +103,11 @@ Double-click **ETF Scanner** on the Desktop to open the dashboard:
   isn't running. **Pause**: stops scanning and alerts until you press Start (it
   stays paused across reboots). **Scan now**: runs a full scan straight away, even
   outside scan hours. **Open log**: opens `scanner.log`.
+- **ETFs to scan ▾**: opens a checklist of every ETF in `config.yaml`. Tick the ones
+  you care about and press **Apply**. The scanner switches within a few seconds: it
+  only scans, and only posts Slack alerts for, the ticked ones, and the table shows
+  just those. The choice is remembered across restarts; tick everything (**Select
+  all**) to go back to the full list. Slack gets a one-line note when the list changes.
 
 Slack keeps working exactly as before: the background scanner does all the
 posting, whether or not the dashboard is open, and it also posts when it's paused
@@ -130,6 +135,7 @@ or resumed. Closing the dashboard doesn't stop the scanner.
 - **Webull data unavailable / Webull data is back**: when the scanner has to fall
   back to Yahoo Finance (with the reason and the fix), and when Webull works again.
 - **ETF scanner paused / resumed**: when you press Pause or Start in the dashboard.
+- **ETF scanner now watching N of 30 ETFs**: when you change the list under **ETFs to scan** in the dashboard.
 - **ETF scanner stopped**: when it's closed normally or uninstalled.
 
 It can't post if the PC loses power or internet, or is switched off. If

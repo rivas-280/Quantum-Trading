@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """ETF Signal Scanner dashboard: a small desktop window that shows whether the
 scanner is running, what it found the last time it checked, and lets you
-start / pause it or run a scan right away.
+start / pause it, run a scan right away, or choose which ETFs it scans.
 
 The scanning itself (and every Slack post) is done by the background scanner,
 `scan.py --loop --post-slack`, which on Windows runs as the scheduled task
 "ETF Signal Scanner". This window only talks to it through two files in
 state/: it reads dashboard.json (written by the scanner) and writes
-control.json (read by the scanner every few seconds). Closing the window does
+control.json (read by the scanner every few seconds; it holds pause, scan-now
+and the list of ETFs chosen in the "ETFs to scan" dropdown). Closing the window does
 not stop the scanner.
 
     pythonw dashboard.py        (the installer puts an "ETF Scanner" shortcut on the desktop)
@@ -36,6 +37,7 @@ CONTROL_FILE = SKILL_DIR / "state" / "control.json"
 DASHBOARD_FILE = SKILL_DIR / "state" / "dashboard.json"
 LOG_FILE = SKILL_DIR / "logs" / "scanner.log"
 SCAN_SCRIPT = SKILL_DIR / "scripts" / "scan.py"
+CONFIG_FILE = SKILL_DIR / "config.yaml"
 WEBULL_LOGIN_FILE = SKILL_DIR / "state" / "webull_login.json"
 WEBULL_TOKEN_FILE = SKILL_DIR / "state" / "webull_token" / "token.txt"
 SOURCE_NAMES = {"webull": "Webull", "yfinance": "Yahoo Finance", "yahoo": "Yahoo Finance", "csv": "CSV files"}
@@ -117,6 +119,116 @@ def scanner_alive(d: dict) -> bool:
     return (now_et() - hb).total_seconds() < limit
 
 
+# ---------------------------------------------------------------- which ETFs to scan
+def load_universe() -> list[dict]:
+    """Every ticker config.yaml scans, in its order: [{ticker, name}, ...].
+    Normally the scanner hands this over in dashboard.json; this is the fallback
+    for when it has never run (importing scan pulls in pandas, so it is slow)."""
+    try:
+        import scan
+        return scan.universe_tickers(scan.load_config(CONFIG_FILE))
+    except Exception:              # unreadable config: the dropdown is simply empty
+        return []
+
+
+def chosen_tickers(control: dict, universe: list[dict]) -> list[str] | None:
+    """The tickers picked in the dropdown, in config order; None = all of them
+    (nothing saved, everything picked, or the saved ones no longer exist)."""
+    saved = control.get("tickers")
+    if not isinstance(saved, list):
+        return None
+    wanted = {str(t).strip().upper() for t in saved if str(t).strip()}
+    if not universe:               # ETF list not known yet: trust what was saved
+        return sorted(wanted) or None
+    keep = [u["ticker"] for u in universe if u["ticker"] in wanted]
+    return keep if keep and len(keep) < len(universe) else None
+
+
+def pick_label(selection: list[str] | None, total: int) -> str:
+    if not total:
+        return f"ETFs to scan: {len(selection)} chosen  ▾" if selection else "ETFs to scan  ▾"
+    return f"ETFs to scan: {'all ' + str(total) if not selection else f'{len(selection)} of {total}'}  ▾"
+
+
+class TickerPicker(tk.Toplevel):
+    """The drop-down under the "ETFs to scan" button: a checklist of every ETF
+    in config.yaml. Apply saves the choice; the scanner picks it up within
+    seconds and only scans (and alerts on) the ticked ones."""
+
+    COLUMNS = 3
+
+    def __init__(self, parent, anchor, universe: list[dict], selection: list[str] | None, on_apply):
+        super().__init__(parent)
+        self.title("Choose ETFs to scan")
+        self.transient(parent)
+        self.resizable(False, False)
+        self.on_apply = on_apply
+        self.universe = universe
+        picked = set(selection) if selection else {u["ticker"] for u in universe}
+        self.vars = {u["ticker"]: tk.BooleanVar(self, value=u["ticker"] in picked) for u in universe}
+
+        box = ttk.Frame(self, padding=12)
+        box.pack(fill="both", expand=True)
+        ttk.Label(box, text="Tick the ETFs you want scanned. The others are skipped: no scans, no Slack alerts.",
+                  foreground=GREY).grid(row=0, column=0, columnspan=2 * self.COLUMNS, sticky="w", pady=(0, 8))
+        rows = -(-len(universe) // self.COLUMNS)           # fill down each column, like a list
+        for i, u in enumerate(universe):
+            r, c = 1 + i % rows, 2 * (i // rows)           # ticker and name in their own columns so names line up
+            ttk.Checkbutton(box, text=u["ticker"], variable=self.vars[u["ticker"]],
+                            command=self._count).grid(row=r, column=c, sticky="w", padx=(0, 8), pady=1)
+            name = ttk.Label(box, text=u["name"], foreground=GREY)
+            name.grid(row=r, column=c + 1, sticky="w", padx=(0, 22))
+            name.bind("<Button-1>", lambda e, t=u["ticker"]: self._toggle(t))   # clicking the name ticks it too
+        bar = ttk.Frame(box)
+        bar.grid(row=rows + 1, column=0, columnspan=2 * self.COLUMNS, sticky="ew", pady=(10, 0))
+        ttk.Button(bar, text="Select all", command=lambda: self._set_all(True)).pack(side="left")
+        ttk.Button(bar, text="Clear all", command=lambda: self._set_all(False)).pack(side="left", padx=(6, 0))
+        self.count_lbl = ttk.Label(bar, text="")
+        self.count_lbl.pack(side="left", padx=(14, 0))
+        ttk.Button(bar, text="Cancel", command=self.destroy).pack(side="right")
+        self.btn_apply = ttk.Button(bar, text="Apply", style="Big.TButton", command=self._apply)
+        self.btn_apply.pack(side="right", padx=(0, 6))
+        self._count()
+
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.bind("<Return>", lambda e: self._apply())
+        self.update_idletasks()                             # open right under the button, kept on screen
+        x = min(anchor.winfo_rootx(), max(0, self.winfo_screenwidth() - self.winfo_reqwidth() - 20))
+        y = min(anchor.winfo_rooty() + anchor.winfo_height() + 2,
+                max(0, self.winfo_screenheight() - self.winfo_reqheight() - 60))
+        self.geometry(f"+{x}+{y}")
+        try:
+            self.grab_set()                                 # modal: one choice at a time
+        except tk.TclError:
+            pass
+        self.focus_set()
+
+    def picked(self) -> list[str]:
+        return [u["ticker"] for u in self.universe if self.vars[u["ticker"]].get()]
+
+    def _toggle(self, ticker: str):
+        self.vars[ticker].set(not self.vars[ticker].get())
+        self._count()
+
+    def _set_all(self, value: bool):
+        for v in self.vars.values():
+            v.set(value)
+        self._count()
+
+    def _count(self):
+        n = len(self.picked())
+        self.count_lbl.configure(text=f"{n} of {len(self.universe)} selected" if n else "Pick at least one",
+                                 foreground=GREY if n else RED)
+        self.btn_apply.state(["!disabled"] if n else ["disabled"])
+
+    def _apply(self):
+        picked = self.picked()
+        if not picked:
+            return
+        self.on_apply(None if len(picked) == len(self.universe) else picked)
+        self.destroy()
+
+
 # ---------------------------------------------------------------- scheduled task
 def task_state() -> str | None:
     """'Running' / 'Ready' / 'Disabled', or None if the task isn't installed."""
@@ -195,6 +307,9 @@ class Dashboard(tk.Tk):
         self.shown_scan = None
         self.rows_by_ticker: dict[str, dict] = {}
         self.charts: dict[str, tk.Toplevel] = {}
+        self.universe: list[dict] = []           # filled from dashboard.json (or config on demand)
+        self.selection: list[str] | None = None
+        self.picker = None
         self.task = None
         self.task_checked = 0.0
         self.notice = ("", GREY)
@@ -226,10 +341,13 @@ class Dashboard(tk.Tk):
         self.btn_start = ttk.Button(buttons, text="▶  Start scanner", style="Big.TButton", command=self.start)
         self.btn_pause = ttk.Button(buttons, text="❚❚  Pause", style="Big.TButton", command=self.pause)
         self.btn_scan = ttk.Button(buttons, text="⟳  Scan now", style="Big.TButton", command=self.scan_now)
+        self.btn_pick = ttk.Button(buttons, text=pick_label(None, len(self.universe)), style="Big.TButton",
+                                   command=self.choose_tickers)
         self.btn_log = ttk.Button(buttons, text="Open log", command=self.open_log)
         self.btn_webull = ttk.Button(buttons, text="Connect Webull", command=self.connect_webull)
         self.login_proc = None
-        for i, b in enumerate((self.btn_start, self.btn_pause, self.btn_scan, self.btn_log, self.btn_webull)):
+        for i, b in enumerate((self.btn_start, self.btn_pause, self.btn_scan, self.btn_pick,
+                               self.btn_log, self.btn_webull)):
             b.grid(row=0, column=i, padx=(0, 8))
 
         info = ttk.Frame(self, padding=(14, 6, 14, 6))
@@ -242,6 +360,7 @@ class Dashboard(tk.Tk):
             self.info[key] = lbl
         self.notice_lbl = ttk.Label(info, text="", foreground=BLUE)
         self.notice_lbl.grid(row=5, column=0, columnspan=2, sticky="w", pady=(4, 0))
+        info.columnconfigure(1, weight=1)       # a long notice must not push the values sideways
 
         body = ttk.PanedWindow(self, orient="vertical")
         body.pack(fill="both", expand=True, padx=14, pady=(4, 6))
@@ -343,6 +462,36 @@ class Dashboard(tk.Tk):
         self.say("Scan requested. It starts within 5 seconds and takes a minute or two; "
                  "new signals are posted to Slack as usual.")
         self.after(500, self.refresh_once)
+
+    def choose_tickers(self):
+        if self.picker is not None and self.picker.winfo_exists():
+            self.picker.lift()
+            return
+        if not self.universe:
+            self.universe = load_universe()
+        if not self.universe:
+            messagebox.showerror("ETF Scanner", f"Couldn't read the ETF list from\n{CONFIG_FILE}")
+            return
+        self.picker = TickerPicker(self, self.btn_pick, self.universe, self.selection, self.apply_tickers)
+
+    def apply_tickers(self, tickers: list[str] | None):
+        try:
+            write_control(tickers=tickers)
+        except OSError as exc:
+            messagebox.showerror("ETF Scanner", str(exc))
+            return
+        total = len(self.universe)
+        what = f"all {total} ETFs" if not tickers else f"{len(tickers)} of {total} ETFs ({', '.join(tickers)})"
+        if scanner_alive(self.data) and "universe" not in self.data:
+            # a scanner started before this feature existed doesn't read the choice
+            self.say(f"Saved: {what}. The running scanner is an older version: restart it "
+                     "(run windows\\install.ps1 again) for this to take effect.", AMBER, 120)
+        elif scanner_alive(self.data):
+            self.say(f"Now scanning {what}. The scanner switches within a few seconds; "
+                     "its next scan (and Slack alerts) cover only these.", GREEN, 30)
+        else:
+            self.say(f"Saved: {what}. It applies when the scanner is started.", AMBER, 30)
+        self.after(100, self.refresh_once)
 
     def open_chart_from(self, tree, event=None):
         item = tree.identify_row(event.y) if event is not None else tree.focus()
@@ -510,7 +659,11 @@ class Dashboard(tk.Tk):
             self.notice_lbl.configure(text="")
             self.notice_until = 0
 
-        key = (s.get("scanned_at"), s.get("forced"))
+        if d.get("universe"):
+            self.universe = d["universe"]
+        self.selection = chosen_tickers(control, self.universe)
+        self.btn_pick.configure(text=pick_label(self.selection, len(self.universe)))
+        key = (s.get("scanned_at"), s.get("forced"), tuple(self.selection or ()))
         if key != self.shown_scan:
             self.shown_scan = key
             self.fill_tables(s)
@@ -522,6 +675,13 @@ class Dashboard(tk.Tk):
         self.sig.delete(*self.sig.get_children())
         self.all.delete(*self.all.get_children())
         rows = s.get("rows") or []
+        if self.selection:                 # show only the chosen ETFs, even before the next scan
+            keep = set(self.selection)
+            rows = [r for r in rows if r["ticker"] in keep]
+            self.all_box.configure(text=f" Your {len(self.selection)} chosen ETFs  "
+                                        "(double-click one for its candle chart) ")
+        else:
+            self.all_box.configure(text=" All ETFs  (double-click one for its candle chart) ")
         self.rows_by_ticker = {r["ticker"]: r for r in rows}
         order = {"bull_signal": 0, "bear_signal": 0, "watch": 1, "plain": 2}
         for row in sorted(rows, key=lambda r: (order[row_tag(r)], r["ticker"])):
@@ -537,7 +697,7 @@ class Dashboard(tk.Tk):
                 row["ticker"], row.get("name", ""), f"${price:,.2f}" if isinstance(price, (int, float)) else "",
                 *[tf_cell(row["timeframes"].get(tf)) for tf in tfs], look_at(row)))
         if rows and not self.sig.get_children():
-            self.sig.insert("", "end", values=("", "No signals or watches in the last scan.", "", "", "", ""))
+            self.sig.insert("", "end", values=("", "", "", "", "No signals or watches in the last scan.", ""))
         errs = s.get("errors") or []
         if errs:
             shown = "; ".join(f"{e['ticker']}{'/' + e['timeframe'] if e.get('timeframe') else ''}: "

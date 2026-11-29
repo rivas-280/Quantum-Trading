@@ -1,3 +1,4 @@
+import argparse
 import datetime as dt
 import json
 import sys
@@ -543,9 +544,9 @@ def test_scan_summary_for_dashboard(cfg):
 
 def test_control_and_atomic_write(tmp_path, monkeypatch):
     monkeypatch.setattr(scan, "CONTROL_FILE", tmp_path / "state" / "control.json")
-    assert scan.read_control() == {"paused": False, "scan_now": None}   # no file = running
-    scan.write_json_atomic(scan.CONTROL_FILE, {"paused": True, "scan_now": "t1"})
-    assert scan.read_control() == {"paused": True, "scan_now": "t1"}
+    assert scan.read_control() == {"paused": False, "scan_now": None, "tickers": None}   # no file = running, all ETFs
+    scan.write_json_atomic(scan.CONTROL_FILE, {"paused": True, "scan_now": "t1", "tickers": ["soxx", " SPY ", "SPY"]})
+    assert scan.read_control() == {"paused": True, "scan_now": "t1", "tickers": ["SOXX", "SPY"]}
     assert [p.name for p in scan.CONTROL_FILE.parent.iterdir()] == ["control.json"]   # no temp left
 
 
@@ -555,15 +556,19 @@ def test_pause_resume_messages(cfg):
     assert "started, but paused" in scan.lifecycle_message(cfg, "start", 15, paused=True)
 
 
-def loop_harness(cfg, tmp_path, monkeypatch, steps, paused_at_start=False):
+def loop_harness(cfg, tmp_path, monkeypatch, steps, paused_at_start=False, seen_tickers=None, start_control=None):
     """Run run_loop with fake scans; each time.sleep runs the next step, then Ctrl-C."""
     for name in ("CONTROL_FILE", "DASHBOARD_FILE", "STATUS_FILE", "STATE_FILE"):
         monkeypatch.setattr(scan, name, tmp_path / f"{name.lower()}.json")
     if paused_at_start:
-        scan.write_json_atomic(scan.CONTROL_FILE, {"paused": True})
+        start_control = {"paused": True}
+    if start_control:
+        scan.write_json_atomic(scan.CONTROL_FILE, start_control)
     calls, posted = [], []
     def fake_scan_once(c, a):
         calls.append(a.force)
+        if seen_tickers is not None:
+            seen_tickers.append(getattr(a, "tickers", None))
         return summary_scan(cfg)
     monkeypatch.setattr(scan, "scan_once", fake_scan_once)
     monkeypatch.setattr(scan, "emit", lambda s, c, a: None)
@@ -576,7 +581,7 @@ def loop_harness(cfg, tmp_path, monkeypatch, steps, paused_at_start=False):
             raise KeyboardInterrupt
         pending.pop(0)()
     monkeypatch.setattr(scan.time, "sleep", fake_sleep)
-    args = type("A", (), {"interval": None, "post_slack": True, "force": False})()
+    args = argparse.Namespace(interval=None, post_slack=True, force=False, tickers=None)
     assert scan.run_loop(cfg, args) == 0
     return calls, posted, json.loads(scan.DASHBOARD_FILE.read_text())
 
@@ -591,6 +596,42 @@ def test_loop_pause_scan_now_resume(cfg, tmp_path, monkeypatch):
     assert d["state"] == "stopped" and d["paused"] is False and d["scan_now_handled"] == "t1"
     assert d["last_result"] == "scanned" and d["last_scan"]["signal_count"] == 1
     assert d["heartbeat"] and d["next_check"] and d["slack_webhook"] is True
+
+
+def test_selected_tickers(cfg):
+    total = len(scan.universe_tickers(cfg))
+    assert total == len(cfg["universe"]) and scan.universe_tickers(cfg)[0] == {"ticker": "SPY", "name": "S&P 500"}
+    assert scan.selected_tickers(cfg, None) is None and scan.selected_tickers(cfg, []) is None
+    assert scan.selected_tickers(cfg, ["soxx", "SPY", "NOPE"]) == ["SPY", "SOXX"]      # config order, unknown dropped
+    assert scan.selected_tickers(cfg, ["NOPE"]) is None                                 # nothing valid -> all
+    assert scan.selected_tickers(cfg, [u["ticker"] for u in scan.universe_tickers(cfg)]) is None   # everything -> all
+    msg = scan.selection_message(cfg, ["SPY", "SOXX"])
+    assert f"now watching 2 of {total} ETFs" in msg and "SPY, SOXX" in msg
+    assert f"now watching all {total} ETFs" in scan.selection_message(cfg, None)
+    cfg["slack"]["status_messages"] = False
+    assert scan.selection_message(cfg, ["SPY"]) is None
+
+
+def test_loop_scans_only_tickers_chosen_in_dashboard(cfg, tmp_path, monkeypatch):
+    ctl = lambda **kw: (lambda: scan.write_json_atomic(scan.CONTROL_FILE, {**scan.read_control(), **kw}))
+    seen = []
+    calls, posted, d = loop_harness(cfg, tmp_path, monkeypatch, [
+        ctl(tickers=["SOXX", "SPY"]), ctl(scan_now="t1"), ctl(tickers=None)], seen_tickers=seen)
+    # scheduled scan (all) -> rescans at once with the choice -> Scan now keeps it -> back to all
+    assert seen == [None, "SPY,SOXX", "SPY,SOXX", None]
+    assert calls == [False, False, True, False]
+    kinds = [m.split("**")[1] for m in posted]
+    assert kinds == ["ETF scanner started", f"ETF scanner now watching 2 of {len(cfg['universe'])} ETFs",
+                     f"ETF scanner now watching all {len(cfg['universe'])} ETFs", "ETF scanner stopped"]
+    assert d["tickers"] is None and d["universe"][0]["ticker"] == "SPY"
+
+
+def test_loop_starts_with_saved_choice(cfg, tmp_path, monkeypatch):
+    seen = []
+    calls, posted, d = loop_harness(cfg, tmp_path, monkeypatch, [], seen_tickers=seen,
+                                    start_control={"tickers": ["QQQ"]})
+    assert seen == ["QQQ"] and d["tickers"] == ["QQQ"]
+    assert [m.split("**")[1] for m in posted] == ["ETF scanner started", "ETF scanner stopped"]   # no change, no notice
 
 
 def test_loop_starts_paused_and_skips_scans(cfg, tmp_path, monkeypatch):
@@ -618,6 +659,63 @@ def test_dashboard_helpers(tmp_path, monkeypatch):
     assert dashboard.tf_cell(None) == "no data"
     row = {"alerts": [{"direction": "bear", "level": "SIGNAL", "funds": ["SOXS (3x inverse leveraged)"]}]}
     assert dashboard.row_tag(row) == "bear_signal" and dashboard.look_at(row) == "Bear: SOXS (3x inverse leveraged)"
+
+
+def test_dashboard_ticker_choice_helpers():
+    pytest.importorskip("tkinter")
+    import dashboard
+    uni = [{"ticker": t, "name": t} for t in ("SPY", "QQQ", "SOXX")]
+    assert dashboard.chosen_tickers({}, uni) is None
+    assert dashboard.chosen_tickers({"tickers": ["soxx", "SPY", "GONE"]}, uni) == ["SPY", "SOXX"]
+    assert dashboard.chosen_tickers({"tickers": ["SPY", "QQQ", "SOXX"]}, uni) is None      # everything = all
+    assert dashboard.chosen_tickers({"tickers": ["QQQ"]}, []) == ["QQQ"]                   # list not known yet
+    assert dashboard.pick_label(None, 30) == "ETFs to scan: all 30  ▾"
+    assert dashboard.pick_label(["SPY", "QQQ"], 30) == "ETFs to scan: 2 of 30  ▾"
+    assert dashboard.pick_label(None, 0) == "ETFs to scan  ▾"
+
+
+def test_dashboard_ticker_picker_window(cfg, tmp_path, monkeypatch):
+    tk = pytest.importorskip("tkinter")
+    import dashboard
+    for name in ("CONTROL_FILE", "DASHBOARD_FILE"):
+        monkeypatch.setattr(dashboard, name, tmp_path / f"{name.lower()}.json")
+    monkeypatch.setattr(dashboard, "task_state", lambda: None)
+    uni = scan.universe_tickers(cfg)
+    rows = [{"ticker": u["ticker"], "name": u["name"], "price": 100.0, "timeframes": {}, "alerts": []} for u in uni]
+    scan.write_json_atomic(dashboard.DASHBOARD_FILE, {
+        "heartbeat": dashboard.now_et().isoformat(), "state": "idle", "universe": uni,
+        "last_scan": {"scanned_at": "2026-11-05T10:00:20-05:00", "timeframes": ["1h"], "rows": rows}})
+    try:
+        app = dashboard.Dashboard()
+    except tk.TclError:
+        pytest.skip("no display")
+    try:
+        app.update()
+        assert app.btn_pick.cget("text") == f"ETFs to scan: all {len(uni)}  ▾"
+        assert len(app.all.get_children()) == len(uni)
+        app.choose_tickers()
+        pick = app.picker
+        assert all(v.get() for v in pick.vars.values())             # opens with the current choice (all)
+        pick._set_all(False)
+        assert "disabled" in pick.btn_apply.state()                 # can't apply an empty list
+        for t in ("SOXX", "SPY"):
+            pick.vars[t].set(True)
+        pick._count()
+        assert pick.count_lbl.cget("text") == f"2 of {len(uni)} selected"
+        pick._apply()
+        assert dashboard.read_json(dashboard.CONTROL_FILE)["tickers"] == ["SPY", "SOXX"]   # config order
+        app.refresh_once()
+        assert app.btn_pick.cget("text") == f"ETFs to scan: 2 of {len(uni)}  ▾"
+        assert [app.all.item(i, "values")[0] for i in app.all.get_children()] == ["SOXX", "SPY"]  # table filtered at once
+        app.choose_tickers()                                        # reopens showing the saved choice
+        assert sorted(t for t, v in app.picker.vars.items() if v.get()) == ["SOXX", "SPY"]
+        app.picker._set_all(True)
+        app.picker._apply()                                         # everything ticked = back to all
+        assert dashboard.read_json(dashboard.CONTROL_FILE)["tickers"] is None
+        app.refresh_once()
+        assert len(app.all.get_children()) == len(uni)
+    finally:
+        app.destroy()
 
 
 # ---------------------------------------------------------------- chart window
