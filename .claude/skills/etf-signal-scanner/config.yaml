@@ -89,10 +89,22 @@ rules:
     # close = candle closes outside the band
     # cross = close moves from inside to outside the band on that bar
     mode: touch
+    # true = the band pierce is one of the conditions (4 in all).
+    # false = information only: alerts still show "pierced lower band (info)",
+    # but SIGNAL / WATCH count only RSI, StochRSI and MACD. If you set false, also
+    # set signal_min_conditions: 3 and watch_min_conditions: 2 below.
+    counts: true
 
   # How many enabled conditions must be met.
   signal_min_conditions: 4   # full confluence -> SIGNAL
   watch_min_conditions: 3    # near-miss -> WATCH (set higher than 4 to disable)
+
+  # Only count bearish setups while VIX is inside this range (0 = no limit).
+  # e.g. above: 16 -> bearish setups only when VIX > 16. VIX comes from Yahoo
+  # (^VIX); if it can't be fetched, bearish setups are skipped for that scan.
+  bearish_vix:
+    above: 0
+    below: 0
 
   # A trigger that disappears (e.g. a live bar moving back inside the band) is
   # remembered this long, so if it comes straight back it isn't alerted again.

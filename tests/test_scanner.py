@@ -1320,3 +1320,65 @@ def test_backtest_walk_has_no_lookahead(cfg):
     early = [t for t in triggers if t["candle"] < idx[cut]]
     assert early == [t for t in backtest.walk(cfg, later, "1h", None)[0] if t["candle"] < idx[cut]]
     assert all(t["signal_time"] > t["candle"] for t in triggers)       # acted on at the candle's close
+
+
+# ---------------------------------------------------------------- Bollinger as info, VIX gate for bearish setups
+
+def test_bollinger_as_information_only(cfg):
+    df = frame(rsi7=[25], rsi14=[29], stoch_k=[5], stoch_d=[10], macd_hist=[-0.9, -0.6, -0.3, -0.1], low=[94.0])
+    assert scan.evaluate_direction(df, "bull", cfg)["met"] == 4
+    cfg["rules"]["bollinger"]["counts"] = False
+    cfg["rules"]["signal_min_conditions"], cfg["rules"]["watch_min_conditions"] = 3, 2
+    ev = scan.evaluate_direction(df, "bull", cfg)
+    assert ev["level"] == "SIGNAL" and (ev["met"], ev["enabled"]) == (3, 3)
+    assert "bollinger" not in ev["conditions"] and ev["details"]["bollinger"] is True
+    no_band = scan.evaluate_direction(frame(rsi7=[25], rsi14=[29], stoch_k=[5], stoch_d=[10],
+                                            macd_hist=[-0.9, -0.6, -0.3, -0.1]), "bull", cfg)
+    assert no_band["level"] == "SIGNAL" and no_band["details"]["bollinger"] is False   # band no longer needed
+    two = scan.evaluate_direction(frame(rsi7=[25], rsi14=[29], stoch_k=[50], stoch_d=[50],
+                                        macd_hist=[-0.9, -0.6, -0.3, -0.1]), "bull", cfg)
+    assert two["level"] == "WATCH" and two["met"] == 2
+    t = {"level": "SIGNAL", "met": 3, "enabled": 3, "conditions": ev["conditions"], "macd": ev["details"]["macd"],
+         "band": True, "indicators": {"rsi14": 29.0, "stoch_k": 5.0}}
+    assert scan._timeframe_line("1h", t, True, 14).endswith("pierced lower band (info)")
+
+
+def test_vix_gate_for_bearish_setups(cfg, monkeypatch):
+    assert scan.vix_gate(cfg) == (None, None)                          # off by default
+    cfg["rules"]["bearish_vix"] = {"above": 16}
+    monkeypatch.setattr(scan, "latest_vix", lambda: 18.4)
+    assert scan.vix_gate(cfg) == (18.4, None)
+    monkeypatch.setattr(scan, "latest_vix", lambda: 14.2)
+    assert scan.vix_gate(cfg) == (14.2, "VIX 14.2 is not above 16")
+    cfg["rules"]["bearish_vix"] = {"below": 16}
+    assert scan.vix_gate(cfg) == (14.2, None)
+    monkeypatch.setattr(scan, "latest_vix", lambda: (_ for _ in ()).throw(RuntimeError("down")))
+    vix, why = scan.vix_gate(cfg)
+    assert vix is None and "bearish setups are skipped" in why
+
+
+def test_run_scan_blocks_bearish_setups_outside_vix_range(cfg, tmp_path, monkeypatch):
+    rng = np.random.default_rng(5)
+    idx = pd.date_range("2026-06-01 09:30", periods=600, freq="h", tz=ET)
+    close = 100 + np.cumsum(rng.normal(0, 0.5, len(idx)))
+    close[-6:] += np.linspace(0, 12, 6)                                  # sharp rally -> overbought
+    bars = pd.DataFrame({"open": close, "high": close + 2.5, "low": close - 0.3, "close": close, "volume": 1.0}, index=idx)
+    monkeypatch.setattr(scan, "load_bars", lambda t, tfs, dc, s, p=None: {tf: bars for tf in tfs})
+    cfg["data"].update(source="yfinance", timeframes=["1h"])
+    cfg["data"].pop("fallback_source", None)
+    now = dt.datetime(2026, 7, 1, 12, 0, tzinfo=ET)
+    free = scan.run_scan(cfg, {"SPY"}, now)
+    lvl = free["results"][0]["timeframes"]["1h"]["bear"]["level"]
+    assert lvl is not None and free["vix"] is None                      # a bearish setup with no VIX rule
+    cfg["rules"]["bearish_vix"] = {"above": 16}
+    monkeypatch.setattr(scan, "latest_vix", lambda: 13.0)
+    low = scan.run_scan(cfg, {"SPY"}, now)
+    bear = low["results"][0]["timeframes"]["1h"]["bear"]
+    assert bear["level"] is None and bear["details"]["vix_blocked"] == lvl and low["vix_block"] == "VIX 13.0 is not above 16"
+    monkeypatch.setattr(scan, "latest_vix", lambda: 21.0)
+    high = scan.run_scan(cfg, {"SPY"}, now)
+    assert high["results"][0]["timeframes"]["1h"]["bear"]["level"] == lvl
+    monkeypatch.setattr(scan, "STATE_FILE", tmp_path / "s.json")
+    scan.apply_state(high, cfg, False, now)
+    msg = scan.alert_message(next(a for a in high["alerts"] if a["direction"] == "bear"), cfg, ["1h"])
+    assert "· VIX 21.0" in msg.split("\n")[2]

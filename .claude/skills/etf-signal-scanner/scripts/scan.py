@@ -278,7 +278,11 @@ def evaluate_direction(df: pd.DataFrame, direction: str, cfg: dict) -> dict:
                 mask = (df["close"] > df["bb_upper"]) & (df["close"].shift() <= df["bb_upper"].shift())
             else:
                 mask = df["high"] > df["bb_upper"]
-        conditions["bollinger"] = _recent(mask, window)
+        pierced = _recent(mask, window)
+        if b.get("counts", True):
+            conditions["bollinger"] = pierced
+        else:                            # information only: shown in alerts, not one of the conditions
+            details["bollinger"] = pierced
 
     met = sum(conditions.values())
     enabled = len(conditions)
@@ -565,6 +569,31 @@ def prefetch_webull(tickers: list[str], timeframes: list[str], data_cfg: dict) -
         return None, f"{type(exc).__name__}: {exc}"
 
 
+def latest_vix() -> float:
+    """Latest VIX value (Yahoo ^VIX; Webull's API doesn't serve the index)."""
+    bars = clean_bars(fetch_yfinance("^VIX", "15m", "5d", False))
+    if bars.empty:
+        raise RuntimeError("no VIX data")
+    return float(bars.close.iloc[-1])
+
+
+def vix_gate(cfg: dict) -> tuple[float | None, str | None]:
+    """rules.bearish_vix: (VIX value, why bearish setups are off) - why is None when allowed."""
+    g = (cfg.get("rules") or {}).get("bearish_vix") or {}
+    above, below = float(g.get("above") or 0), float(g.get("below") or 0)
+    if not above and not below:
+        return None, None
+    try:
+        vix = latest_vix()
+    except Exception as exc:
+        return None, f"VIX unavailable ({type(exc).__name__}: {str(exc)[:80]}), so bearish setups are skipped this scan"
+    if above and vix <= above:
+        return vix, f"VIX {vix:.1f} is not above {above:g}"
+    if below and vix >= below:
+        return vix, f"VIX {vix:.1f} is not below {below:g}"
+    return vix, None
+
+
 def run_scan(cfg: dict, only: set[str] | None, now: dt.datetime) -> dict:
     data_cfg = cfg["data"]
     timeframes = configured_timeframes(data_cfg)
@@ -589,6 +618,9 @@ def run_scan(cfg: dict, only: set[str] | None, now: dt.datetime) -> dict:
         session = requests.Session()
 
     results, errors = [], []
+    vix, vix_block = vix_gate(cfg)
+    if vix_block and vix is None:
+        errors.append({"ticker": "VIX", "error": vix_block})
     for target in targets:
         t = target["ticker"]
         try:
@@ -608,6 +640,9 @@ def run_scan(cfg: dict, only: set[str] | None, now: dt.datetime) -> dict:
                     raise RuntimeError(f"only {0 if bars is None else len(bars)} {tf} bars, need {need}")
                 check_price_jumps(bars, float(data_cfg.get("max_bar_change", 0.4)))
                 res = analyze(bars, cfg)
+                if vix_block and res["bear"]["level"]:     # bearish setups only count inside the VIX range
+                    res["bear"]["details"]["vix_blocked"] = res["bear"]["level"]
+                    res["bear"]["level"] = None
                 res["live"] = bool(now < bar_end(bars.index[-1], tf, session_close))
                 res["extended_hours"] = bool(data_cfg.get("include_prepost")) and TIMEFRAMES[tf][1] < 1440
                 tf_results[tf] = res
@@ -625,6 +660,7 @@ def run_scan(cfg: dict, only: set[str] | None, now: dt.datetime) -> dict:
         "requested_source": requested,
         "source_error": source_error,
         "tickers_scanned": len(results),
+        "vix": vix, "vix_block": vix_block,
         "errors": errors,
         "results": results,
     }
@@ -649,6 +685,7 @@ def _tf_summary(res: dict, direction: str, tf: str) -> dict:
     return {"timeframe": tf, "level": ev["level"], "met": ev["met"], "enabled": ev["enabled"],
             "lean": lean(res),
             "conditions": ev["conditions"], "macd": ev["details"].get("macd"),
+            "band": ev["details"].get("bollinger"),           # set when the band is information only
             "last_bar": res["last_bar"], "live": res.get("live", False),
             "indicators": res["indicators"]}
 
@@ -690,7 +727,7 @@ def apply_state(scan: dict, cfg: dict, use_state: bool, now: dt.datetime) -> Non
                 "ticker": res["ticker"], "name": res["name"], "direction": direction,
                 "level": best, "new": bool(new_tfs), "triggers": triggers, "new_triggers": new_tfs,
                 "trade": res["trade_bull" if direction == "bull" else "trade_bear"],
-                "price": res["price"],
+                "price": res["price"], "vix": scan.get("vix"),
                 "timeframes": {tf: _tf_summary(r, direction, tf) for tf, r in tfs.items()},
             })
     cleared = []
@@ -797,6 +834,8 @@ def _timeframe_line(tf: str, t: dict, bull: bool, rsi_len: int) -> str:
         met.append(f"pierced {band} band")
     elif "bollinger" in cond and t["level"]:
         missing.append(f"hasn't pierced {band} band")
+    elif "bollinger" not in cond and t.get("band"):
+        met.append(f"pierced {band} band (info)")
     if t["level"]:   # on near-misses, name the oscillator that is holding it back
         if cond.get("rsi") is False:
             missing.insert(0, f"RSI not {extreme} enough")
@@ -839,6 +878,8 @@ def alert_message(a: dict, cfg: dict, timeframes: list[str]) -> str:
         fund_line = f"Fund{'s' if len(a['trade']) > 1 else ''} to look at: {funds}"
     else:
         fund_line = f"No {kind} fund mapped for {a['ticker']}"
+    if not bull and a.get("vix") is not None:
+        fund_line += f" · VIX {a['vix']:.1f}"
     lines = [_timeframe_line(tf, a["timeframes"][tf], bull, rsi_len) for tf in order]
     if missing:
         lines.append(f"• {', '.join(missing)}: no data this scan")
