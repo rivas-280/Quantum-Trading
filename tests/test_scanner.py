@@ -1520,3 +1520,29 @@ def test_4h_check_only_runs_for_alerts_that_would_post(cfg, tmp_path, monkeypatc
     monkeypatch.setattr(scan, "entry_check", lambda *a, **k: pytest.fail("no download for an ongoing alert"))
     scan.add_4h_checks(s, cfg)
     assert "check4h" not in s["alerts"][0]
+
+
+def test_macd_not_turning_blurbs(cfg):
+    def tf(level, met, macd_met):
+        return {"level": level, "met": met, "enabled": 4,
+                "conditions": {"rsi": True, "stochrsi": True, "macd": macd_met, "bollinger": not macd_met},
+                "macd": {"state": "approaching" if macd_met else "diverging", "met": macd_met, "bars_to_cross": 1.0},
+                "indicators": {"rsi14": 28.0, "stoch_k": 9.0}}
+    a = {"ticker": "SOXX", "name": "Semiconductors", "direction": "bull", "level": "WATCH", "price": 136.43,
+         "triggers": {"4h": "WATCH"}, "new_triggers": ["4h"],
+         "trade": [{"ticker": "SOXL", "leverage": 3.0, "type": "leveraged"}],
+         "timeframes": {"4h": tf("WATCH", 3, False), "1h": tf(None, 1, True)}}
+    msg = scan.alert_message(a, cfg, ["1h", "4h"])
+    assert "⏳ _MACD hasn't turned up yet on the 4h chart, so the dip may keep falling" in msg
+    a["timeframes"]["4h"] = tf("WATCH", 3, True)                     # MACD turning on the chart that triggered
+    assert "⏳" not in scan.alert_message(a, cfg, ["1h", "4h"])
+    charts = {t: {"timeframe": t, "met": 2, "enabled": 3, "level": None, "band": None,
+                  "conditions": {"rsi": True, "stochrsi": True, "macd": False},
+                  "macd": {"state": "diverging", "met": False}, "indicators": {"rsi14": 80.0, "stoch_k": 100.0}}
+              for t in ("1h", "2h", "3h")}
+    b = {"ticker": "SOXX", "name": "Semiconductors", "new": True, "price": 185.39, "vix": 14.6,
+         "trade": [{"ticker": "SOXS", "leverage": -3.0, "type": "inverse leveraged"}],
+         "mtf": {"tier": "short", "charts": charts}}
+    assert "⏳ _MACD is still rising on every chart" in scan.mtf_short_message(b, cfg)
+    charts["2h"]["conditions"]["macd"] = True                        # turning down on one chart: no warning
+    assert "⏳" not in scan.mtf_short_message(b, cfg)

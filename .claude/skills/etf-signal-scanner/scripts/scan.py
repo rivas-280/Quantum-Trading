@@ -633,6 +633,10 @@ def mtf_short_message(a: dict, cfg: dict) -> str:
              f"Fund to look at: {funds} · tested as a quick trade: +3% target, take +1% after a day", ""]
     order = sorted(m["timeframes"], key=lambda tf: (-charts[tf]["met"], m["timeframes"].index(tf)))
     lines += [_timeframe_line(tf, {**charts[tf], "level": None}, False, 14) for tf in order]
+    if not any(charts[tf]["conditions"].get("macd") for tf in m["timeframes"]):
+        lines.append("⏳ _MACD is still rising on every chart, so the rally may run further before it turns. "
+                     "In testing these still made money, but about half as much (69% won vs 83% when "
+                     "MACD had started turning down on at least one chart)._")
     lines += ["", "_Experimental: in testing this worked only in calm markets (VIX 16 or lower) and only as a "
                   "quick trade. Not financial advice._"]
     return "\n".join(lines)
@@ -979,6 +983,11 @@ def alert_message(a: dict, cfg: dict, timeframes: list[str]) -> str:
     if not bull and a.get("vix") is not None:
         fund_line += f" · VIX {a['vix']:.1f}"
     lines = [_timeframe_line(tf, a["timeframes"][tf], bull, rsi_len) for tf in order]
+    if lead and not any(a["timeframes"][tf]["conditions"].get("macd") for tf in lead):
+        way = "dip may keep falling" if bull else "rally may keep rising"
+        lines.append(f"⏳ _MACD hasn't turned {'up' if bull else 'down'} yet on the {charts} chart"
+                     f"{'s' if len(lead) > 1 else ''}, so the {way} before it reverses. In testing these "
+                     "won about as often, but the biggest losses came from them._")
     c4 = a.get("check4h")
     if c4:
         if c4.get("verdict"):

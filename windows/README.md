@@ -156,6 +156,9 @@ or resumed. Closing the dashboard doesn't stop the scanner.
 - **QQQ · quick short setup (experimental)** (red): the short alerts. Overbought (RSI / StochRSI /
   MACD) on at least 2 of the 1h, 2h and 3h charts while VIX is 16 or lower, pointing to the inverse
   fund as a quick trade (`multi_timeframe_short` in `config.yaml`).
+- **⏳ MACD line**: a long or short alert gets an extra ⏳ line when MACD hasn't started turning yet
+  (long: on the chart that triggered; short: on any of the 1h / 2h / 3h charts), meaning the move may run
+  further before it reverses. In testing those trades still made money but did worse.
 - **ETF scanner now watching N of 30 ETFs**: when you change the list under **ETFs to scan** in the dashboard.
 - **ETF scanner stopped**: when it's closed normally or uninstalled.
 
