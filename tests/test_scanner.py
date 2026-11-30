@@ -1382,3 +1382,86 @@ def test_run_scan_blocks_bearish_setups_outside_vix_range(cfg, tmp_path, monkeyp
     scan.apply_state(high, cfg, False, now)
     msg = scan.alert_message(next(a for a in high["alerts"] if a["direction"] == "bear"), cfg, ["1h"])
     assert "· VIX 21.0" in msg.split("\n")[2]
+
+
+# ---------------------------------------------------------------- multi-timeframe quick-short alert
+
+def rally_bars(n=600, rally=12.0, seed=5):
+    rng = np.random.default_rng(seed)
+    days = pd.bdate_range("2026-03-02", periods=n // 7 + 2)
+    idx = pd.DatetimeIndex([pd.Timestamp(f"{d.date()} {h}", tz=ET) for d in days
+                            for h in ("09:30", "10:30", "11:30", "12:30", "13:30", "14:30", "15:30")])[:n]
+    close = 100 + np.cumsum(rng.normal(0, 0.4, len(idx)))
+    close[-14:] += np.linspace(0, rally, 14)
+    return pd.DataFrame({"open": close, "high": close + 0.3, "low": close - 0.3, "close": close, "volume": 1.0}, index=idx)
+
+
+def mtf_frames(h):
+    return {"1h": h, "2h": scan.resample_session(h, 120), "3h": scan.resample_session(h, 180),
+            "4h": scan.resample_session(h, 240), "1d": scan.resample_session(h, 1440)}
+
+
+def test_mtf_short_tiers(cfg):
+    cfg["multi_timeframe_short"] = {"enabled": True}
+    h = rally_bars()
+    now = h.index[-1] + pd.Timedelta(hours=2)                      # every candle complete
+    st = scan.mtf_short_state(cfg, mtf_frames(h), now)
+    assert set(st["charts"]) == {"1h", "2h", "3h"} and all(c["enabled"] == 3 for c in st["charts"].values())
+    mets = [c["met"] for c in st["charts"].values()]
+    expect = ("strong" if sum(m == 3 for m in mets) >= 2 else "short" if sum(m >= 2 for m in mets) >= 2 else None)
+    assert st["tier"] == expect and st["tier"] is not None          # a sharp rally is overbought on 2+ charts
+    calm = scan.mtf_short_state(cfg, mtf_frames(rally_bars(rally=0.0)), now)
+    assert calm["tier"] is None
+    assert scan.mtf_short_state(cfg, {"1h": h}, now)["tier"] is None   # missing charts: no call
+
+
+def test_mtf_short_alert_flow(cfg, tmp_path, monkeypatch):
+    cfg["multi_timeframe_short"] = {"enabled": True, "vix_max": 16}
+    cfg["data"].update(source="yfinance", timeframes=["1h"])
+    cfg["data"].pop("fallback_source", None)
+    frames = mtf_frames(rally_bars())
+    loaded = []
+    monkeypatch.setattr(scan, "load_bars", lambda t, tfs, dc, s, p=None: loaded.append(list(tfs)) or {tf: frames[tf] for tf in tfs})
+    monkeypatch.setattr(scan, "mtf_short_state", lambda c, per_tf, now: {
+        "tier": "short", "charts": {tf: {"timeframe": tf, "met": m, "enabled": 3, "level": None,
+                                         "conditions": {"rsi": m > 0, "stochrsi": m > 1, "macd": m > 2},
+                                         "macd": {"state": "approaching", "met": m > 2, "bars_to_cross": 1.0},
+                                         "band": None, "indicators": {"rsi14": 74.0, "stoch_k": 95.0}}
+                                    for tf, m in (("1h", 3), ("2h", 2), ("3h", 1))}})
+    monkeypatch.setattr(scan, "STATE_FILE", tmp_path / "state.json")
+    now = dt.datetime(2026, 6, 1, 12, 0, tzinfo=ET)
+    for vix, expect in ((14.8, 1), (21.0, 0)):
+        monkeypatch.setattr(scan, "latest_vix", lambda v=vix: v)
+        scan.STATE_FILE.unlink(missing_ok=True)
+        s = scan.run_scan(cfg, {"QQQ"}, now)
+        assert loaded[-1] == ["1h", "2h", "3h"] and s["vix"] == vix
+        scan.apply_state(s, cfg, True, now)
+        assert len(s["mtf_alerts"]) == expect
+    monkeypatch.setattr(scan, "latest_vix", lambda: 14.8)
+    scan.STATE_FILE.unlink()
+    s = scan.run_scan(cfg, {"QQQ"}, now)
+    scan.apply_state(s, cfg, True, now)
+    msg = scan.build_notification(s, cfg)["messages"][-1]
+    lines = msg.split("\n")
+    assert lines[0] == ":small_red_triangle_down: **QQQ · quick short setup** (experimental) · Nasdaq-100 · $" + f"{s['results'][0]['price']:,.2f}"
+    assert lines[1] == "**Overbought on 2 of 3 charts** (1h 3/3, 2h 2/3, 3h 1/3) · VIX 14.8"
+    assert lines[2].startswith("Fund to look at: **SQQQ** (3x inverse leveraged), **QID** (2x inverse leveraged)")
+    assert lines[4].startswith("• **1h** :white_check_mark::white_check_mark::white_check_mark: · RSI 74 · StochRSI 95")
+    s2 = scan.run_scan(cfg, {"QQQ"}, now)                            # same setup next scan: not posted again
+    scan.apply_state(s2, cfg, True, now)
+    assert s2["mtf_alerts"][0]["new"] is False and scan.build_notification(s2, cfg) is None
+    cfg["multi_timeframe_short"]["enabled"] = False                   # switched off: nothing extra loaded or posted
+    s3 = scan.run_scan(cfg, {"QQQ"}, now)
+    assert loaded[-1] == ["1h"] and "mtf_short" not in s3["results"][0]
+
+
+def test_webull_3h_candles_are_built_from_1h(cfg, monkeypatch):
+    import webull_source as wb
+    h = rally_bars(n=70)
+    asked = []
+    monkeypatch.setattr(wb, "fetch_bars", lambda syms, tf, count=600, prepost=False, **k: asked.append(tf) or {"QQQ": h})
+    pre, err = scan.prefetch_webull(["QQQ"], ["1h", "2h", "3h"], {"webull_bars": 600})
+    assert err is None and asked == ["1h", "2h"] and set(pre) == {"1h", "2h"}      # no 3h request
+    data_cfg = {"source": "webull", "include_prepost": False}
+    got = scan.load_bars("QQQ", ["1h", "3h"], data_cfg, None, pre)
+    assert len(got["1h"]) == 70 and [t.strftime("%H:%M") for t in got["3h"].index[:3]] == ["09:30", "12:30", "15:30"]

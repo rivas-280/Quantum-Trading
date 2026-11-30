@@ -515,13 +515,15 @@ def load_bars(ticker: str, timeframes: list[str], data_cfg: dict, session,
         import webull_source as wb
         out = {}
         for tf in timeframes:
-            got = (prefetched or {}).get(tf)
+            src = tf if tf in wb.TIMESPANS else "1h"      # e.g. 3h: built from Webull's 1h candles
+            got = (prefetched or {}).get(src)
             if got is None:
-                got = wb.fetch_bars([ticker], tf, int(data_cfg.get("webull_bars", 600)), prepost)
+                got = wb.fetch_bars([ticker], src, int(data_cfg.get("webull_bars", 600)), prepost)
             bars = got.get(ticker.upper())
             if bars is None or bars.empty:
-                raise RuntimeError(f"Webull returned no {tf} candles")
-            out[tf] = clean_bars(bars)
+                raise RuntimeError(f"Webull returned no {src} candles")
+            bars = clean_bars(bars)
+            out[tf] = bars if src == tf else resample_session(bars, TIMEFRAMES[tf][1], session_hours(data_cfg)[0])
         return out
     ranges = data_cfg.get("history_range", "auto")
     anchor = session_hours(data_cfg)[0]
@@ -561,12 +563,79 @@ def prefetch_webull(tickers: list[str], timeframes: list[str], data_cfg: dict) -
     try:
         count = int(data_cfg.get("webull_bars", 600))
         prepost = bool(data_cfg.get("include_prepost", False))
-        return {tf: wb.fetch_bars(tickers, tf, count, prepost) for tf in timeframes}, None
+        wanted = list(dict.fromkeys(tf if tf in wb.TIMESPANS else "1h" for tf in timeframes))
+        return {tf: wb.fetch_bars(tickers, tf, count, prepost) for tf in wanted}, None
     except wb.WebullError as exc:
         return None, str(exc)
     except Exception as exc:                      # unexpected response layout etc.
         wb.reset_client()
         return None, f"{type(exc).__name__}: {exc}"
+
+
+# ---------------------------------------------------------------- multi-timeframe quick-short alert
+# Bearish setup across several charts at once (default 1h / 2h / 3h), counting
+# only RSI, StochRSI and MACD (the Bollinger Band is information here):
+#   short  = at least min_conditions of the 3 on at least min_charts charts
+#   strong = all 3 on at least min_charts charts -> not alerted (in the backtest,
+#            this much overbought meant the rally kept going)
+# Judged on completed candles, only while VIX <= vix_max. Backtested as a quick
+# trade in the inverse fund (+3% target, take +1% after a day).
+
+def mtf_config(cfg: dict) -> dict:
+    m = (cfg.get("multi_timeframe_short") or {})
+    return {"enabled": bool(m.get("enabled", False)),
+            "timeframes": [str(t) for t in (m.get("timeframes") or ["1h", "2h", "3h"])],
+            "min_conditions": int(m.get("min_conditions", 2)), "min_charts": int(m.get("min_charts", 2)),
+            "vix_max": float(m.get("vix_max", 16) or 0)}
+
+
+def mtf_short_state(cfg: dict, per_tf: dict[str, pd.DataFrame], now: dt.datetime) -> dict:
+    """{"tier": "short" | "strong" | None, "charts": {tf: {...}}} from completed candles."""
+    m = mtf_config(cfg)
+    rules_cfg = {**cfg, "rules": {**cfg["rules"], "bollinger": {**cfg["rules"]["bollinger"], "counts": False}}}
+    session_close = session_hours(cfg["data"])[1]
+    need = min_bars_needed(cfg["indicators"])
+    charts = {}
+    for tf in m["timeframes"]:
+        bars = per_tf.get(tf)
+        if bars is None:
+            continue
+        bars = drop_forming_bar(bars, tf, now, session_close)
+        if len(bars) < need:
+            continue
+        ind = compute_indicators(bars.iloc[-400:], cfg["indicators"])
+        ev = evaluate_direction(ind.iloc[-80:], "bear", rules_cfg)
+        last = ind.iloc[-1]
+        charts[tf] = {"timeframe": tf, "level": None, "met": ev["met"], "enabled": ev["enabled"],
+                      "conditions": ev["conditions"], "macd": ev["details"].get("macd"),
+                      "band": ev["details"].get("bollinger"), "last_bar": ind.index[-1].isoformat(),
+                      "indicators": {"rsi14": _num(last.get("rsi14")), "stoch_k": _num(last.get("stoch_k")),
+                                     "rsi7": _num(last.get("rsi7"))}}
+    if len(charts) < len(m["timeframes"]):
+        return {"tier": None, "charts": charts, "incomplete": True}
+    full = sum(c["met"] >= c["enabled"] for c in charts.values())
+    some = sum(c["met"] >= m["min_conditions"] for c in charts.values())
+    tier = "strong" if full >= m["min_charts"] else ("short" if some >= m["min_charts"] else None)
+    return {"tier": tier, "charts": charts}
+
+
+def mtf_short_message(a: dict, cfg: dict) -> str:
+    m = mtf_config(cfg)
+    charts = a["mtf"]["charts"]
+    hits = [tf for tf in m["timeframes"] if charts[tf]["met"] >= m["min_conditions"]]
+    score = ", ".join(f"{tf} {charts[tf]['met']}/{charts[tf]['enabled']}" for tf in m["timeframes"])
+    funds = ", ".join(f"**{e['ticker']}** (" + (f"{abs(e['leverage']):g}x " if e.get("leverage") else "")
+                      + f"{e['type']})" for e in a["trade"]) or "no inverse leveraged fund mapped"
+    lines = [f":small_red_triangle_down: **{a['ticker']} · quick short setup** (experimental) · {a['name']} · "
+             f"${_fmt(a['price'], 2)}",
+             f"**Overbought on {len(hits)} of {len(m['timeframes'])} charts** ({score})"
+             + (f" · VIX {a['vix']:.1f}" if a.get("vix") is not None else ""),
+             f"Fund to look at: {funds} · tested as a quick trade: +3% target, take +1% after a day", ""]
+    order = sorted(m["timeframes"], key=lambda tf: (-charts[tf]["met"], m["timeframes"].index(tf)))
+    lines += [_timeframe_line(tf, {**charts[tf], "level": None}, False, 14) for tf in order]
+    lines += ["", "_Experimental: in testing this worked only in calm markets (VIX 16 or lower) and only as a "
+                  "quick trade. Not financial advice._"]
+    return "\n".join(lines)
 
 
 def latest_vix() -> float:
@@ -601,10 +670,12 @@ def run_scan(cfg: dict, only: set[str] | None, now: dt.datetime) -> dict:
     closed_only = bool(data_cfg.get("closed_bars_only", False))
     session_close = session_hours(data_cfg)[1]
     targets = build_targets(cfg, only)
+    mtf = mtf_config(cfg)
+    load_tfs = list(dict.fromkeys(timeframes + (mtf["timeframes"] if mtf["enabled"] else [])))
     requested = data_cfg.get("source", "yfinance")
     prefetched, source_error = None, None
     if requested == "webull":
-        prefetched, source_error = prefetch_webull([t["ticker"] for t in targets], timeframes, data_cfg)
+        prefetched, source_error = prefetch_webull([t["ticker"] for t in targets], load_tfs, data_cfg)
         if source_error:
             fallback = data_cfg.get("fallback_source")
             if not fallback:
@@ -621,10 +692,16 @@ def run_scan(cfg: dict, only: set[str] | None, now: dt.datetime) -> dict:
     vix, vix_block = vix_gate(cfg)
     if vix_block and vix is None:
         errors.append({"ticker": "VIX", "error": vix_block})
+    if mtf["enabled"] and mtf["vix_max"] and vix is None and not vix_block:
+        try:
+            vix = latest_vix()
+        except Exception as exc:
+            errors.append({"ticker": "VIX", "error": f"VIX unavailable ({type(exc).__name__}: {str(exc)[:80]}), "
+                                                     "so quick-short alerts are skipped this scan"})
     for target in targets:
         t = target["ticker"]
         try:
-            per_tf = load_bars(t, timeframes, data_cfg, session, prefetched)
+            per_tf = load_bars(t, load_tfs, data_cfg, session, prefetched)
         except SystemExit:
             raise
         except Exception as exc:
@@ -650,7 +727,13 @@ def run_scan(cfg: dict, only: set[str] | None, now: dt.datetime) -> dict:
             except Exception as exc:
                 errors.append({"ticker": t, "timeframe": tf, "error": f"{type(exc).__name__}: {exc}"})
         if tf_results:
-            results.append({**target, "price": price, "timeframes": tf_results})
+            row = {**target, "price": price, "timeframes": tf_results}
+            if mtf["enabled"]:
+                try:
+                    row["mtf_short"] = mtf_short_state(cfg, per_tf, now)
+                except Exception as exc:
+                    errors.append({"ticker": t, "timeframe": "quick short", "error": f"{type(exc).__name__}: {exc}"})
+            results.append(row)
 
     return {
         "scanned_at": now.astimezone(ET).isoformat(timespec="seconds"),
@@ -730,6 +813,21 @@ def apply_state(scan: dict, cfg: dict, use_state: bool, now: dt.datetime) -> Non
                 "price": res["price"], "vix": scan.get("vix"),
                 "timeframes": {tf: _tf_summary(r, direction, tf) for tf, r in tfs.items()},
             })
+    mtf = mtf_config(cfg)
+    vix = scan.get("vix")
+    vix_ok = not mtf["vix_max"] or (vix is not None and vix <= mtf["vix_max"])
+    mtf_alerts = []
+    for res in scan["results"]:
+        st = res.get("mtf_short") or {}
+        if st.get("tier") != "short" or not vix_ok:
+            continue
+        key = f"{res['ticker']}:mtf-short"
+        prior = previous.get(key)
+        active[key] = {"level": "SHORT", "last_seen": stamp,
+                       "first_seen": stamp if prior is None else prior.get("first_seen", stamp)}
+        mtf_alerts.append({"ticker": res["ticker"], "name": res["name"], "new": prior is None, "price": res["price"],
+                           "vix": vix, "trade": res["trade_bear"], "mtf": st})
+    scan["mtf_alerts"] = mtf_alerts
     cleared = []
     for key, prior in previous.items():
         if key in active:
@@ -894,11 +992,13 @@ def build_notification(scan: dict, cfg: dict) -> dict | None:
     levels = set(slack.get("levels") or ["SIGNAL"])
     fresh = [a for a in scan.get("alerts", [])
              if any(a["triggers"][tf] in levels for tf in a["new_triggers"])]
-    if not fresh:
+    quick = [a for a in scan.get("mtf_alerts", []) if a["new"]]
+    if not fresh and not quick:
         return None
     return {"channel_id": slack["channel_id"], "channel_name": slack.get("channel_name"),
-            "count": len(fresh),
-            "messages": [alert_message(a, cfg, scan["timeframes"]) for a in fresh]}
+            "count": len(fresh) + len(quick),
+            "messages": [alert_message(a, cfg, scan["timeframes"]) for a in fresh]
+                        + [mtf_short_message(a, cfg) for a in quick]}
 
 
 def format_text(scan: dict, cfg: dict, show_all: bool) -> str:
@@ -1582,7 +1682,8 @@ def scan_summary(scan: dict, forced: bool = False) -> dict:
         rows.append({"ticker": r["ticker"], "name": r.get("name", r["ticker"]), "price": r.get("price"),
                      "trade_bull": [describe_etf(e) for e in r.get("trade_bull", [])],
                      "trade_bear": [describe_etf(e) for e in r.get("trade_bear", [])],
-                     "timeframes": tfs, "alerts": alerts.get(r["ticker"], [])})
+                     "timeframes": tfs, "alerts": alerts.get(r["ticker"], []),
+                     "quick_short": (r.get("mtf_short") or {}).get("tier")})
     return {"scanned_at": scan["scanned_at"], "forced": forced, "timeframes": scan["timeframes"],
             "session": scan.get("session"), "tickers_scanned": scan["tickers_scanned"],
             "source": scan.get("source"), "requested_source": scan.get("requested_source"),

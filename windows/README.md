@@ -150,6 +150,9 @@ or resumed. Closing the dashboard doesn't stop the scanner.
 - **ETF scanner paused / resumed**: when you press Pause or Start in the dashboard.
 - **SOXL position down 10.4%**: when a position in **My positions** passes -10% (then -20%, -30%...),
   with which way its 4h chart leans.
+- **QQQ · quick short setup (experimental)**: only if `multi_timeframe_short: enabled: true` in
+  `config.yaml`. Overbought (RSI / StochRSI / MACD) on at least 2 of the 1h, 2h and 3h charts while
+  VIX is 16 or lower, pointing to the inverse fund as a quick trade.
 - **ETF scanner now watching N of 30 ETFs**: when you change the list under **ETFs to scan** in the dashboard.
 - **ETF scanner stopped**: when it's closed normally or uninstalled.
 

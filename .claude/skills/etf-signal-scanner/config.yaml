@@ -110,6 +110,21 @@ rules:
   # remembered this long, so if it comes straight back it isn't alerted again.
   clear_after_minutes: 60
 
+# ---------------------------------------------------------------- quick-short alert (experimental)
+# A bearish setup across several charts at once, counting RSI / StochRSI / MACD
+# (the band is information): "short" = at least min_conditions of the 3 on at
+# least min_charts of the charts, judged on completed candles. Alerts only while
+# VIX <= vix_max (0 = any VIX). "Strong" (all 3 on min_charts charts) is not
+# alerted: in testing, that much overbought meant the rally kept going.
+# Backtest (SOXX/SPY/QQQ 2024-2026, inverse funds, +3% target / +1% after a day):
+# about +0.8% a trade with VIX <= 16; it lost money with VIX above 16.
+multi_timeframe_short:
+  enabled: false
+  timeframes: [1h, 2h, 3h]
+  min_conditions: 2
+  min_charts: 2
+  vix_max: 16
+
 # ---------------------------------------------------------------- Slack alerts
 # When a timeframe newly triggers at one of `levels`, the scan output includes
 # ready-to-send `notify` messages (one per ticker, showing every timeframe) and
