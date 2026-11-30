@@ -264,7 +264,8 @@ pattern_alerts:
   timeframes: [1h, 4h, 1d]           # 1h: nothing had an edge (all NO EDGE); 2h works too
                                      # (only the 2h inverse H&S breakout had even a weak edge)
   directions: [bull, bear]           # bearish ones had no edge in the mostly rising 2022-2026 market
-  no_edge: true                      # false = post only the EDGE / WEAK EDGE ones
+  no_edge: false                     # true = also post the NO EDGE ones (a grey list each hour, and
+                                     # small-channel posts); they did no better than a random candle
   no_edge_1h_at_close: true          # 1h no-edge lines: one message after the 16:00 candle, not one an hour
   small_channels: [1h]               # timeframes that alert on small channels (a tight 5-15 candle pause
                                      # after a sharp run, breaking either way); [] = off

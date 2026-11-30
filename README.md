@@ -236,8 +236,8 @@ ETFs, regular-hours closed candles, 2022-2026.
   candle in both halves of the test, by 2+ standard errors over 20+ separate events.
   **WEAK EDGE** means it beat the average but could still be luck. **NO EDGE**
   means it didn't. EDGE and WEAK EDGE alerts are posted on their own with a chart.
-  NO EDGE ones are bundled into one grey "No edge in the back-test" message;
-  for 1h, that message comes once, after the 16:00 candle.
+  NO EDGE ones are shown in the dashboard but not posted. Settings → "Also list
+  the ones without an edge" posts them as one grey message.
 - **Daily long method.** It posts four kinds of message:
   - **setup**: on the daily chart, MACD is about to cross up, RSI 7 crosses
     above RSI 14, StochRSI K crosses above D, after being oversold,
@@ -274,7 +274,7 @@ EDGE even though filtered longs tested well. The alert says so.
 | **Isn't getting market data / data is back** | half or more of the ETFs fail to download, and when that recovers |
 | **Webull data unavailable / back** | the scanner had to fall back to Yahoo (with the reason and the fix) |
 | **Paused / resumed / restarting** | you press Pause, Start or Restart in the dashboard |
-| 📈 **EDGE / WEAK EDGE pattern alert**, ⚪ **No edge** list | a pattern, setup or gap on a just-closed candle (section 4.5) |
+| 📈 **EDGE / WEAK EDGE pattern alert** (⚪ **No edge** list only if turned on) | a pattern, setup or gap on a just-closed candle (section 4.5) |
 | 🌱 **Daily long setup**, ✅ **Entry confirmed**, 🟡 **Consider taking profit**, 🏁 **Exit** | the daily long method |
 | ✖ **SIGNAL ended** | an alerted setup gone for 2 scans |
 | **Morning outlook** | weekdays from 08:00 ET |

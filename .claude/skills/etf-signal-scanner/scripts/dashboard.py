@@ -375,7 +375,7 @@ SETTING_DEFAULTS = {
     "slack.alert_timeframes": ["1h", "2h", "4h", "1d"], "slack.alert_directions": ["bull"], "slack.charts": True,
     "slack.lost_messages": True, "daily_method.enabled": True, "daily_method.take_profit_note": True,
     "rules.rsi.require": "lead", "outlook.enabled": True, "heartbeat.enabled": True,
-    "pattern_alerts.enabled": True, "pattern_alerts.no_edge": True, "pattern_alerts.no_edge_1h_at_close": True,
+    "pattern_alerts.enabled": True, "pattern_alerts.no_edge": False, "pattern_alerts.no_edge_1h_at_close": True,
 }
 
 
