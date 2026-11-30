@@ -23,6 +23,7 @@ import csv
 import datetime as dt
 import io
 import json
+import math
 import os
 import queue
 import subprocess
@@ -30,6 +31,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import uuid
 from pathlib import Path
 from tkinter import messagebox, ttk
 from zoneinfo import ZoneInfo
@@ -98,7 +100,7 @@ def parse_position(ticker: str, price: str, shares: str) -> tuple[dict | None, s
         entry = float(price.strip().lstrip("$").replace(",", ""))
     except ValueError:
         entry = 0
-    if entry <= 0:
+    if not math.isfinite(entry) or entry <= 0:          # also rejects "nan" / "inf"
         return None, "Enter the price you paid per share, e.g. 45.84."
     qty = None
     if shares.strip():
@@ -106,11 +108,13 @@ def parse_position(ticker: str, price: str, shares: str) -> tuple[dict | None, s
             qty = float(shares.strip().replace(",", ""))
         except ValueError:
             qty = 0
-        if qty <= 0:
+        if not math.isfinite(qty) or qty <= 0:
             return None, "Shares must be a positive number (or leave it empty)."
         qty = int(qty) if qty.is_integer() else qty
     opened = now_et().isoformat(timespec="seconds")
-    return {"id": f"{t}-{opened}", "ticker": t, "entry": entry, "shares": qty, "opened": opened}, ""
+    # unique even for two entries of the same fund in the same second
+    return {"id": f"{t}-{opened}-{uuid.uuid4().hex[:6]}", "ticker": t, "entry": entry, "shares": qty,
+            "opened": opened}, ""
 
 
 def position_rows(saved: list[dict], priced: list[dict]) -> list[dict]:
@@ -130,7 +134,8 @@ def position_values(r: dict) -> tuple:
     elif r.get("price") is None:
         now, change = "next scan…", ""
     else:
-        now, change = money(r["price"]), f"{r['change_pct']:+.1f}%"
+        change_pct = r.get("change_pct")
+        now, change = money(r["price"]), (f"{change_pct:+.1f}%" if isinstance(change_pct, (int, float)) else "")
     pnl = r.get("pnl")
     lean = {"with": "with you", "against": "against you", "neutral": "neutral"}.get(r.get("lean"), "")
     return (r["ticker"], money(r["entry"]), now, change,
@@ -139,18 +144,11 @@ def position_values(r: dict) -> tuple:
 
 
 def write_control(**changes) -> None:
+    """Update control.json. Only this window writes it (the scanner just reads it),
+    and Tk runs every handler on one thread, so read-modify-write can't race."""
     data = read_json(CONTROL_FILE)
     data.update(changes)
-    CONTROL_FILE.parent.mkdir(parents=True, exist_ok=True)
-    tmp = CONTROL_FILE.with_name(f"control.json.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, indent=2))
-    for _ in range(20):
-        try:
-            os.replace(tmp, CONTROL_FILE)
-            return
-        except PermissionError:
-            time.sleep(0.05)
-    raise OSError(f"Couldn't write {CONTROL_FILE}")
+    write_atomic(CONTROL_FILE, data)
 
 
 def parse_time(s) -> dt.datetime | None:

@@ -810,9 +810,10 @@ def alert_message(a: dict, cfg: dict, timeframes: list[str]) -> str:
     fund), then one line per timeframe, closest setups first. No tables, so it
     reads the same on a phone and through an incoming webhook."""
     bull = a["direction"] == "bull"
-    rsi_len = max(int(x) for x in cfg["indicators"]["rsi"]["lengths"])
+    rsi_len = max((int(x) for x in cfg["indicators"]["rsi"].get("lengths") or []), default=14)
     rank = {"SIGNAL": 2, "WATCH": 1, None: 0}
     shown = [tf for tf in timeframes if a["timeframes"].get(tf)]
+    missing = [tf for tf in timeframes if not a["timeframes"].get(tf)]
     # headline = the timeframes that just triggered at the alert's level
     lead = ([tf for tf in shown if tf in a["new_triggers"] and a["triggers"].get(tf) == a["level"]]
             or [tf for tf in shown if a["triggers"].get(tf) == a["level"]])
@@ -822,10 +823,13 @@ def alert_message(a: dict, cfg: dict, timeframes: list[str]) -> str:
             f"{'upside' if bull else 'downside'}** · {a['name']} · ${_fmt(a['price'], 2)}")
     what = "Signal" if a["level"] == "SIGNAL" else "Watch"
     if lead:
-        first = a["timeframes"][lead[0]]
         charts = lead[0] if len(lead) == 1 else ", ".join(lead[:-1]) + " and " + lead[-1]
-        where = (f"**{what} on the {charts} chart{'s' if len(lead) > 1 else ''}** "
-                 f"({first['met']} of {first['enabled']} conditions)")
+        counts = sorted({(a["timeframes"][tf]["met"], a["timeframes"][tf]["enabled"]) for tf in lead})
+        if len(counts) == 1:
+            score = f"{counts[0][0]} of {counts[0][1]} conditions"
+        else:                                   # timeframes that triggered with different scores
+            score = ", ".join(f"{tf} {a['timeframes'][tf]['met']} of {a['timeframes'][tf]['enabled']}" for tf in lead)
+        where = f"**{what} on the {charts} chart{'s' if len(lead) > 1 else ''}** ({score})"
     else:
         where = f"**{what}**"
     kind = "leveraged" if bull else "inverse leveraged"
@@ -836,6 +840,8 @@ def alert_message(a: dict, cfg: dict, timeframes: list[str]) -> str:
     else:
         fund_line = f"No {kind} fund mapped for {a['ticker']}"
     lines = [_timeframe_line(tf, a["timeframes"][tf], bull, rsi_len) for tf in order]
+    if missing:
+        lines.append(f"• {', '.join(missing)}: no data this scan")
     return "\n".join([head, where, fund_line, "", *lines, "", "_Screening alert, not financial advice._"])
 
 
@@ -1164,10 +1170,10 @@ def resolve_fund(cfg: dict, ticker: str) -> dict:
                     "label": "the ETF itself", "known": True}
         for e in _etfs(entry.get("bull"), False) + _etfs(entry.get("bear"), True):
             if e["ticker"] == t:
+                label = (f"{abs(e['leverage']):g}x {e['type']}" if e.get("leverage") is not None else e["type"])
                 return {"fund": t, "underlying": u, "name": name,
                         "direction": "bull" if e["type"] == "leveraged" else "bear",
-                        "leverage": e["leverage"], "label": describe_etf(e).split(" (", 1)[1].rstrip(")"),
-                        "known": True}
+                        "leverage": e["leverage"], "label": label, "known": True}
     return {"fund": t, "underlying": t, "name": t, "direction": "bull", "leverage": 1.0,
             "label": "not in your ETF list, checked as buying it outright", "known": False}
 
@@ -1201,7 +1207,7 @@ def entry_check(cfg: dict, ticker: str, now: dt.datetime | None = None,
                 bars: pd.DataFrame | None = None) -> dict:
     """Does the 4h chart of `ticker`'s underlying lean the way the trade bets?
     verdict: "with" | "against" | "neutral"."""
-    now = now or dt.datetime.now(tz=ET)
+    now = _as_et(now)
     f = resolve_fund(cfg, ticker)
     source, note = (cfg["data"].get("source", "yfinance"), None)
     if bars is None:
@@ -1261,7 +1267,8 @@ def entry_check_text(c: dict) -> list[str]:
         same = c["forming"]["verdict"] == c["verdict"]
         word = {"with": "your way", "against": "against you", "neutral": "neutral"}[c["forming"]["verdict"]]
         lines.append(f"The candle forming now ({fs:%H:%M}-{fe:%H:%M}) leans {word}"
-                     + ("" if same else "; it can still change before it closes") + ".")
+                     + (" too, though that can still change before it closes" if same
+                        else "; it can still change before it closes") + ".")
     if not c["known"]:
         lines.append(f"{c['fund']} isn't in config.yaml, so this checks {c['fund']}'s own chart as a long position.")
     if c.get("source_note"):
@@ -1334,11 +1341,21 @@ def alert_levels(change_pct: float, first: float, step: float) -> list[float]:
     return [round(first + k * step, 6) for k in range(n)]
 
 
+def _as_et(t: dt.datetime | None) -> dt.datetime:
+    """Now, or `t` in ET; a naive datetime is taken to be ET (not this PC's zone)."""
+    if t is None:
+        return dt.datetime.now(tz=ET)
+    return t.replace(tzinfo=ET) if t.tzinfo is None else t.astimezone(ET)
+
+
 def _held(opened: str | None, now: dt.datetime) -> str:
     try:
-        secs = (now - dt.datetime.fromisoformat(opened)).total_seconds()
+        # subtract in UTC: two ET times subtract by wall clock, which is an hour off across a DST change
+        secs = (_as_et(now).astimezone(dt.timezone.utc)
+                - _as_et(dt.datetime.fromisoformat(opened)).astimezone(dt.timezone.utc)).total_seconds()
     except (TypeError, ValueError):
         return ""
+    secs = max(secs, 0.0)                     # a clock running behind must not show "-1 days"
     days, hours = int(secs // 86400), int(secs % 86400 // 3600)
     return f"{days} day{'s' if days != 1 else ''} {hours} h" if days else f"{max(hours, 0)} h"
 
@@ -1359,17 +1376,21 @@ def position_alert_message(p: dict, level: float) -> str:
     return "\n".join(lines)
 
 
-def check_positions(cfg: dict, now: dt.datetime | None = None) -> tuple[list[dict], list[str]]:
-    """Price every position; return (rows for the dashboard, Slack messages for
-    newly crossed loss levels). Alert state lives in position_alerts.json."""
-    now = now or dt.datetime.now(tz=ET)
+def check_positions(cfg: dict, now: dt.datetime | None = None) -> tuple[list[dict], list[dict]]:
+    """Price every position; return (rows for the dashboard, pending alerts).
+
+    A pending alert is {"id", "levels", "message"} for a newly crossed loss
+    level. Nothing is marked as sent here: the caller posts the message and
+    calls record_position_alert() only once Slack has accepted it, so a dry
+    run or a failed post never suppresses the alert."""
+    now = _as_et(now)
     pcfg = cfg.get("positions") or {}
     first = float(pcfg.get("loss_alert_pct", 10))
     step = float(pcfg.get("repeat_every_pct", 10))
     positions = read_positions()
     sent = {k: v for k, v in _read_json(POSITION_ALERTS_FILE).items()
             if k in {p["id"] for p in positions}}               # forget positions you removed
-    rows, messages = [], []
+    rows, pending = [], []
     for p in positions:
         row = {**p, "price": None, "price_time": None, "change_pct": None, "pnl": None,
                "held": _held(p["opened"], now), "alerted": max(sent.get(p["id"], {}).get("levels") or [0]) or None,
@@ -1391,15 +1412,41 @@ def check_positions(cfg: dict, now: dt.datetime | None = None) -> tuple[list[dic
         except Exception:
             row["check"] = None
         if new:
-            messages.append(position_alert_message(row, max(new)))
-            rec = sent.setdefault(p["id"], {"levels": []})
-            rec["levels"] = sorted(set(rec["levels"]) | set(alert_levels(row["change_pct"], first, step)))
-            rec["last_alert"] = now.isoformat(timespec="seconds")
-            row["alerted"] = max(rec["levels"])
+            pending.append({"id": p["id"], "levels": alert_levels(row["change_pct"], first, step),
+                            "message": position_alert_message(row, max(new))})
         row.pop("check", None)
         rows.append(row)
+    if sent != _read_json(POSITION_ALERTS_FILE):       # only forgetting removed positions
+        write_json_atomic(POSITION_ALERTS_FILE, sent)
+    return rows, pending
+
+
+def record_position_alert(alert: dict, now: dt.datetime | None = None) -> None:
+    """Mark an alert's loss levels as sent (call only after Slack accepted it)."""
+    sent = _read_json(POSITION_ALERTS_FILE)
+    rec = sent.setdefault(alert["id"], {"levels": []})
+    rec["levels"] = sorted(set(rec.get("levels") or []) | set(alert["levels"]))
+    rec["last_alert"] = _as_et(now).isoformat(timespec="seconds")
     write_json_atomic(POSITION_ALERTS_FILE, sent)
-    return rows, messages
+
+
+def deliver_position_alerts(pending: list[dict], rows: list[dict], url: str | None) -> list[str]:
+    """Post each pending alert; record the ones Slack accepted and show them as
+    alerted. Returns error strings (unsent alerts are retried next check)."""
+    errors = []
+    for a in pending:
+        if not url:
+            errors.append(f"{a['message'].splitlines()[0]}: not sent (no Slack webhook)")
+            continue
+        errs = post_to_slack([a["message"]], url)
+        if errs:
+            errors += [f"{a['message'].splitlines()[0]}: {e}" for e in errs]
+            continue
+        record_position_alert(a)
+        for r in rows:
+            if r["id"] == a["id"]:
+                r["alerted"] = max(a["levels"])
+    return errors
 
 
 def positions_signature() -> tuple:
@@ -1571,15 +1618,15 @@ def run_loop(cfg: dict, args) -> int:
             status.save(positions=[], positions_checked=stamp())
             return
         try:
-            rows, msgs = check_positions(cfg)
+            rows, pending = check_positions(cfg)
         except Exception as exc:
             print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} position check failed: {exc}", file=sys.stderr, flush=True)
             return
-        for m in msgs:
-            print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} Position alert: {m.splitlines()[0]}", file=sys.stderr, flush=True)
-            if url:
-                for err in post_to_slack([m], url):
-                    print(f"Slack post failed: {err}", file=sys.stderr, flush=True)
+        for a in pending:
+            print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} Position alert: {a['message'].splitlines()[0]}",
+                  file=sys.stderr, flush=True)
+        for err in deliver_position_alerts(pending, rows, url):
+            print(f"Slack post failed, will retry next check: {err}", file=sys.stderr, flush=True)
         status.save(positions=rows, positions_checked=stamp())
 
     def check(force: bool = False) -> None:
@@ -1735,7 +1782,8 @@ def main(argv=None) -> int:
         return 1 if failed else 0
 
     if args.positions:
-        rows, msgs = check_positions(cfg)
+        rows, pending = check_positions(cfg)
+        msgs = [a["message"] for a in pending]
         if args.json:
             print(json.dumps({"positions": rows, "alerts": msgs}, indent=2, default=str))
         else:
@@ -1750,10 +1798,11 @@ def main(argv=None) -> int:
                           + (f"  (alerted at -{r['alerted']:g}%)" if r["alerted"] else ""))
             for m in msgs:
                 print("\n" + m)
-        if args.post_slack and msgs:
-            url = webhook_url()
-            for err in (post_to_slack(msgs, url) if url else ["no webhook URL"]):
+        if args.post_slack and pending:            # without --post-slack this is a dry run: nothing is recorded
+            for err in deliver_position_alerts(pending, rows, webhook_url()):
                 print(f"Slack post failed: {err}", file=sys.stderr)
+        elif pending and not args.json:
+            print("\n(Not posted and not marked as sent: add --post-slack to send these.)")
         return 0
 
     if args.announce:

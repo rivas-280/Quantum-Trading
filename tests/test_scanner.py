@@ -311,8 +311,8 @@ def test_alert_message_bearish_watch_and_missing_conditions(cfg):
     assert "Funds to look at: **SQQQ** (3x inverse leveraged), **QID** (2x inverse leveraged)" in msg
     assert "watch · RSI 75 · StochRSI 96 · MACD just crossed down · pierced upper band · RSI not high enough" in msg
     assert "watch · RSI 75 · StochRSI 96 · pierced upper band · MACD not turning yet" in msg
-    assert msg.split("\n")[-3].endswith("· RSI 75 · StochRSI 96 · MACD crossed earlier")   # 1d: short, no level
-    assert "**2h**" not in msg                                                              # no data for 2h
+    assert msg.split("\n")[-4].endswith("· RSI 75 · StochRSI 96 · MACD crossed earlier")   # 1d: short, no level
+    assert msg.split("\n")[-3] == "• 2h: no data this scan"                                 # said, not dropped
     a["trade"] = []
     assert "No inverse leveraged fund mapped for QQQ" in scan.alert_message(a, cfg, ["1h", "4h", "1d"])
 
@@ -557,7 +557,8 @@ def test_pause_resume_messages(cfg):
     assert "started, but paused" in scan.lifecycle_message(cfg, "start", 15, paused=True)
 
 
-def loop_harness(cfg, tmp_path, monkeypatch, steps, paused_at_start=False, seen_tickers=None, start_control=None):
+def loop_harness(cfg, tmp_path, monkeypatch, steps, paused_at_start=False, seen_tickers=None, start_control=None,
+                 post_fails=False):
     """Run run_loop with fake scans; each time.sleep runs the next step, then Ctrl-C."""
     for name in ("CONTROL_FILE", "DASHBOARD_FILE", "STATUS_FILE", "STATE_FILE"):
         monkeypatch.setattr(scan, name, tmp_path / f"{name.lower()}.json")
@@ -574,7 +575,8 @@ def loop_harness(cfg, tmp_path, monkeypatch, steps, paused_at_start=False, seen_
     monkeypatch.setattr(scan, "scan_once", fake_scan_once)
     monkeypatch.setattr(scan, "emit", lambda s, c, a: None)
     monkeypatch.setattr(scan, "webhook_url", lambda: "https://hooks.slack.com/x")
-    monkeypatch.setattr(scan, "post_to_slack", lambda msgs, url: posted.extend(msgs) or [])
+    monkeypatch.setattr(scan, "post_to_slack",
+                        lambda msgs, url: posted.extend(msgs) or (["HTTP 500"] if post_fails else []))
     monkeypatch.setattr(scan, "seconds_until_next_run", lambda *a: 900)
     pending = list(steps)
     def fake_sleep(_):
@@ -993,30 +995,82 @@ def position_env(cfg, tmp_path, monkeypatch, prices):
 def test_position_alerts_fire_once_per_level(cfg, tmp_path, monkeypatch):
     prices = {"SOXL": 95.0, "SPXS": 50.0}
     position_env(cfg, tmp_path, monkeypatch, prices)
+    sent = []
+    monkeypatch.setattr(scan, "post_to_slack", lambda msgs, url: sent.extend(msgs) or [])
     now = dt.datetime(2026, 11, 6, 19, 46, tzinfo=ET)
     scan.write_json_atomic(scan.POSITIONS_FILE, {"positions": [
         {"id": "a", "ticker": "soxl", "entry": 100.93, "shares": 28, "opened": "2026-10-29T05:08:47-04:00"},
         {"id": "b", "ticker": "SPXS", "entry": 48.0, "opened": "2026-11-06T10:00:00-05:00"},
         {"id": "bad", "ticker": "X", "entry": "oops"}]})
-    rows, msgs = scan.check_positions(cfg, now)
-    assert [r["ticker"] for r in rows] == ["SOXL", "SPXS"] and msgs == []        # -5.9%: no alert yet
-    prices["SOXL"] = 90.43                                                        # -10.4%
-    rows, msgs = scan.check_positions(cfg, now)
-    assert len(msgs) == 1 and rows[0]["alerted"] == 10 and rows[0]["lean"] == "against"
-    lines = msgs[0].split("\n")
+    rows, pending = scan.check_positions(cfg, now)
+    assert [r["ticker"] for r in rows] == ["SOXL", "SPXS"] and pending == []      # -5.9%: no alert yet
+    prices["SOXL"] = 90.43                                                         # -10.4%
+    rows, pending = scan.check_positions(cfg, now)
+    assert len(pending) == 1 and pending[0]["levels"] == [10] and rows[0]["lean"] == "against"
+    lines = pending[0]["message"].split("\n")
     assert lines[0] == (":warning: **SOXL position down 10.4%** · passed -10% · paid $100.93, now $90.43 · "
                         "8 days 15 h held · about -$294")
     assert lines[1] == "SOXX 4h chart leans against you (upside 0/4 vs downside 2/4, RSI 61, StochRSI 88)"
     assert "Nothing is sold automatically" in lines[2]
-    assert scan.check_positions(cfg, now)[1] == []                               # no repeat at the same level
-    prices["SOXL"] = 44.22                                                        # -56%: one message, levels 20-50
-    rows, msgs = scan.check_positions(cfg, now)
-    assert len(msgs) == 1 and "down 56.2%** · passed -50%" in msgs[0] and rows[0]["alerted"] == 50
+    assert scan.deliver_position_alerts(pending, rows, "https://hooks.slack.com/x") == []
+    assert len(sent) == 1 and rows[0]["alerted"] == 10
+    assert scan.check_positions(cfg, now)[1] == []                                # no repeat once delivered
+    prices["SOXL"] = 44.22                                                         # -56%: one message, levels 20-50
+    rows, pending = scan.check_positions(cfg, now)
+    assert len(pending) == 1 and "down 56.2%** · passed -50%" in pending[0]["message"]
+    scan.deliver_position_alerts(pending, rows, "https://hooks.slack.com/x")
+    assert rows[0]["alerted"] == 50 and json.loads(scan.POSITION_ALERTS_FILE.read_text())["a"]["levels"] == [10, 20, 30, 40, 50]
     assert rows[1]["change_pct"] > 0 and rows[1]["alerted"] is None and rows[1]["pnl"] is None
-    scan.write_json_atomic(scan.POSITIONS_FILE, {"positions": [                   # sold SOXL, bought it again
+    scan.write_json_atomic(scan.POSITIONS_FILE, {"positions": [                    # sold SOXL, bought it again
         {"id": "c", "ticker": "SOXL", "entry": 45.84, "opened": "2026-11-06T14:29:15-05:00"}]})
-    rows, msgs = scan.check_positions(cfg, now)
-    assert msgs == [] and json.loads(scan.POSITION_ALERTS_FILE.read_text()) == {}  # old alerts forgotten
+    rows, pending = scan.check_positions(cfg, now)
+    assert pending == [] and json.loads(scan.POSITION_ALERTS_FILE.read_text()) == {}  # old alerts forgotten
+
+
+def alerts_on_file():
+    f = scan.POSITION_ALERTS_FILE
+    return json.loads(f.read_text()) if f.exists() else {}
+
+
+def test_position_alert_not_recorded_unless_slack_accepts_it(cfg, tmp_path, monkeypatch, capsys):
+    position_env(cfg, tmp_path, monkeypatch, {"SOXL": 85.0})
+    scan.write_json_atomic(scan.POSITIONS_FILE, {"positions": [
+        {"id": "a", "ticker": "SOXL", "entry": 100.0, "opened": "2026-11-06T10:00:00-05:00"}]})
+    # dry run: --positions without --post-slack shows the alert but doesn't mark it sent
+    assert scan.main(["--positions"]) == 0
+    out = capsys.readouterr().out
+    assert "SOXL position down 15.0%" in out and "Not posted and not marked as sent" in out
+    assert scan.main(["--positions", "--json"]) == 0
+    capsys.readouterr()
+    assert alerts_on_file() == {}
+    # Slack refuses: still not recorded, so the next check tries again
+    monkeypatch.setattr(scan, "webhook_url", lambda: "https://hooks.slack.com/x")
+    monkeypatch.setattr(scan, "post_to_slack", lambda msgs, url: ["HTTP 500: oops"])
+    assert scan.main(["--positions", "--post-slack"]) == 0
+    assert "Slack post failed" in capsys.readouterr().err
+    assert alerts_on_file() == {}
+    rows, pending = scan.check_positions(cfg)
+    assert len(pending) == 1
+    assert scan.deliver_position_alerts(pending, rows, None)[0].endswith("not sent (no Slack webhook)")
+    # Slack accepts: recorded, and quiet afterwards
+    monkeypatch.setattr(scan, "post_to_slack", lambda msgs, url: [])
+    assert scan.main(["--positions", "--post-slack"]) == 0
+    assert json.loads(scan.POSITION_ALERTS_FILE.read_text())["a"]["levels"] == [10]
+    assert scan.check_positions(cfg)[1] == []
+
+
+def test_loop_retries_position_alert_after_failed_post(cfg, tmp_path, monkeypatch):
+    position_env(cfg, tmp_path, monkeypatch, {"SOXL": 80.0})
+    add = lambda: scan.write_json_atomic(scan.POSITIONS_FILE, {"positions": [
+        {"id": "a", "ticker": "SOXL", "entry": 100.0, "opened": "2026-11-06T10:00:00-05:00"}]})
+    calls, posted, d = loop_harness(cfg, tmp_path, monkeypatch, [add])
+    assert d["positions"][0]["alerted"] == 20
+    # same again, but Slack fails: nothing recorded, the dashboard doesn't show it as alerted
+    scan.POSITION_ALERTS_FILE.unlink()
+    scan.POSITIONS_FILE.unlink()
+    calls, posted, d = loop_harness(cfg, tmp_path, monkeypatch, [add], post_fails=True)
+    assert d["positions"][0]["alerted"] is None and alerts_on_file() == {}
+    assert any("SOXL position down 20.0%" in m for m in posted)              # it was attempted
 
 
 def test_position_price_error_is_shown_not_fatal(cfg, tmp_path, monkeypatch):
@@ -1080,6 +1134,113 @@ def test_dashboard_positions(cfg, tmp_path, monkeypatch):
         app.destroy()
 
 
+
+# ---------------------------------------------------------------- review fixes (Webull, dashboard, scan)
+
+def test_webull_mixed_timezones_in_one_response():
+    import webull_source as wb
+    rows = [{"time": 1793889000000, "open": 1, "high": 2, "low": 0.5, "close": 1.5, "volume": 10},       # epoch ms (UTC)
+            {"time": "2026-11-05T11:30:00-05:00", "open": 1, "high": 2, "low": 0.5, "close": 1.6, "volume": 10}]
+    df = wb.bars_frame(rows, daily=False)
+    assert len(df) == 2 and str(df.index.tz) == "America/New_York"
+    assert df.index[1] == pd.Timestamp("2026-11-05 11:30", tz=ET)
+
+
+class FakeMarket:
+    def __init__(self, fail_on=None):
+        self.calls, self.fail_on = [], fail_on
+
+    def get_batch_history_bar(self, chunk, category, span, count, trading_sessions):
+        self.calls.append(category)
+        if category == self.fail_on:
+            raise RuntimeError("HTTP 429 too many requests")
+        body = [{"symbol": s, "result": [{"time": 1793889000000, "open": 1, "high": 2, "low": 0.5, "close": 1.5,
+                                          "volume": 5}]} for s in chunk if s != "MRVL" or category == "US_STOCK"]
+        return type("R", (), {"status_code": 200, "json": lambda self: body, "text": ""})()
+
+
+def test_webull_keeps_partial_results_and_skips_empty_requests(monkeypatch):
+    import webull_source as wb
+    market = FakeMarket(fail_on="US_STOCK")
+    monkeypatch.setattr(wb, "client", lambda token_wait=0: type("C", (), {"market_data": market})())
+    monkeypatch.setattr(wb, "parse_bars_response", lambda body, chunk, daily: {
+        r["symbol"]: wb.bars_frame(r["result"], daily) for r in body})
+    got = wb.fetch_bars(["SOXX", "SPY", "MRVL"], "1h")       # ETFs arrive, the stock retry fails
+    assert sorted(got) == ["SOXX", "SPY"] and market.calls == ["US_ETF", "US_STOCK"]
+    market2 = FakeMarket(fail_on="US_ETF")                   # nothing fetched at all: still an error
+    monkeypatch.setattr(wb, "client", lambda token_wait=0: type("C", (), {"market_data": market2})())
+    with pytest.raises(wb.WebullError):
+        wb.fetch_bars(["SOXX"], "1h")
+    monkeypatch.setattr(wb, "client", lambda token_wait=0: pytest.fail("logged in for nothing"))
+    assert wb.fetch_bars([], "1h") == {} and wb.fetch_bars(["", " "], "1h") == {}
+
+
+def test_webull_client_login_is_serialised(monkeypatch):
+    import threading as th
+    import webull_source as wb
+    made = []
+    def slow_make(token_wait):
+        if wb._client is None:
+            time.sleep(0.05)
+            made.append(1)
+            wb._client = object()
+        return wb._client
+    monkeypatch.setattr(wb, "_make_client", slow_make)
+    wb.reset_client()
+    threads = [th.Thread(target=wb.client) for _ in range(5)]
+    for x in threads:
+        x.start()
+    for x in threads:
+        x.join()
+    assert made == [1]                                       # one login, not five
+    wb.reset_client()
+
+
+def test_dashboard_review_fixes():
+    pytest.importorskip("tkinter")
+    import dashboard
+    for bad in ("nan", "inf", "-inf", "NaN"):
+        assert dashboard.parse_position("SOXL", bad, "")[0] is None
+        assert dashboard.parse_position("SOXL", "45", bad)[0] is None
+    a, b = dashboard.parse_position("SOXL", "45", "")[0], dashboard.parse_position("SOXL", "45", "")[0]
+    assert a["id"] != b["id"]                                    # same fund, same second: still unique
+    row = {"ticker": "SOXL", "entry": 45.0, "price": 44.0, "change_pct": None}
+    assert dashboard.position_values(row)[:4] == ("SOXL", "$45.00", "$44.00", "")
+
+
+def test_scan_review_fixes(cfg):
+    assert scan.resolve_fund(cfg, "SOXS")["label"] == "3x inverse leveraged"
+    cfg["universe"] = [{"underlying": "ABC", "name": "Test", "bull": ["ABCU"], "bear": []}]    # no leverage given
+    assert scan.resolve_fund(cfg, "ABCU")["label"] == "leveraged"
+    now = dt.datetime(2026, 11, 6, 12, 0, tzinfo=ET)
+    assert scan._held("2026-11-06T12:30:00-05:00", now) == "0 h"                  # clock skew: not negative
+    assert scan._held("2026-10-29T05:08:47-04:00", dt.datetime(2026, 11, 6, 19, 46, tzinfo=ET)) == "8 days 15 h"  # across DST
+    naive = dt.datetime(2026, 11, 6, 17, 0)                                        # taken as ET, not this PC's zone
+    assert scan._as_et(naive) == dt.datetime(2026, 11, 6, 17, 0, tzinfo=ET)
+
+
+def test_entry_check_with_naive_now_and_forming_note(cfg):
+    bars = fourh_bars(fall=True)
+    c = scan.entry_check(cfg, "SOXL", dt.datetime(2026, 11, 6, 17, 0), bars)      # naive = 17:00 ET: complete
+    assert c["candle_start"].startswith("2026-11-06T13:30") and c["forming"] is None
+    c["forming"] = {"start": "2026-11-09T09:30:00-05:00", "end": "2026-11-09T13:30:00-05:00", "verdict": c["verdict"]}
+    assert scan.entry_check_text(c)[-1].endswith("too, though that can still change before it closes.")
+
+
+def test_alert_headline_with_different_scores_per_timeframe(cfg):
+    def tf(level, met):
+        return {"level": level, "met": met, "enabled": 4, "conditions": {"rsi": True, "stochrsi": True,
+                "macd": met > 3, "bollinger": met > 2}, "macd": {"state": "diverging", "met": False},
+                "indicators": {"rsi14": 20.0, "stoch_k": 5.0}}
+    a = {"ticker": "SPY", "name": "S&P 500", "direction": "bull", "level": "SIGNAL", "price": 700.0,
+         "triggers": {"1h": "SIGNAL", "2h": "SIGNAL"}, "new_triggers": ["1h", "2h"],
+         "trade": [{"ticker": "SPXL", "leverage": 3.0, "type": "leveraged"}],
+         "timeframes": {"1h": tf("SIGNAL", 4), "2h": tf("SIGNAL", 3)}}
+    cfg["indicators"]["rsi"]["lengths"] = []                                     # no RSI lengths: falls back to 14
+    msg = scan.alert_message(a, cfg, ["1h", "2h"])
+    assert "**Signal on the 1h and 2h charts** (1h 4 of 4, 2h 3 of 4)" in msg
+
+
 # ---------------------------------------------------------------- backtest
 
 def test_backtest_simulate_entry_exit_and_stop():
@@ -1097,6 +1258,50 @@ def test_backtest_simulate_entry_exit_and_stop():
     assert s2["exit"] == "3 days" and s2["ret stop/3d"] == pytest.approx(0.01)
     assert backtest.simulate(fund, idx[-1] + pd.Timedelta(hours=2), {"4 h": 4}, 21) is None   # no later candle
     assert np.isnan(backtest.simulate(fund, idx[-3], {"4 h": 4}, 21)["ret 4 h"])              # not enough candles left
+    gap = fund.copy()                                  # overnight gap: closes jump from -2% straight to -30%
+    gap.loc[idx[1:4], "close"] = 98.0
+    gap.loc[idx[4:], "close"] = 70.0
+    g = backtest.simulate(gap, idx[0], {"4 h": 4}, 21)
+    assert g["exit"] == "stop -10%" and g["ret stop/3d"] == pytest.approx(-0.30)   # full gap loss, not -10%
+    assert g["exit_time stop/3d"] == idx[4]
+    c = backtest.simulate(calm, idx[0], {"4 h": 4}, 21, cost=0.001)               # 10 bps round trip
+    assert c["ret 4 h"] == pytest.approx(0.01 - 0.001) and c["ret stop/3d"] == pytest.approx(0.01 - 0.001)
+
+
+def test_backtest_baseline_matches_simulate_basis():
+    import backtest
+    idx = pd.date_range("2026-11-02 09:30", periods=12, freq="h", tz=ET)
+    fund = pd.DataFrame({"open": np.arange(100, 112.0), "close": np.arange(100.5, 112.5)}, index=idx)
+    base = backtest.baseline(fund, {"4 h": 4}, idx[0], cost=0.001)["ret 4 h"]
+    for i in range(len(base)):                         # every baseline value == a trade entered at that candle
+        sim = backtest.simulate(fund, idx[i], {"4 h": 4}, 4, cost=0.001)
+        assert base.iloc[i] == pytest.approx(sim["ret 4 h"])
+
+
+def test_backtest_one_at_a_time():
+    import backtest
+    t0 = pd.Timestamp("2026-11-02 09:30", tz=ET)
+    h = pd.Timedelta(hours=1)
+    trades = pd.DataFrame({"fund": ["SOXL", "SOXL", "SOXL", "SPXL"],
+                           "entry_time": [t0, t0 + h, t0 + 5 * h, t0 + h],
+                           "exit_time 4 h": [t0 + 3 * h, t0 + 4 * h, t0 + 8 * h, t0 + 4 * h],
+                           "ret 4 h": [0.01, 0.02, -0.01, 0.03]})
+    kept = backtest.non_overlapping(trades, "ret 4 h")
+    assert sorted(kept.index) == [0, 2, 3]             # the 2nd SOXL signal came while the 1st was open
+    s = backtest.summarise(trades, ["ret 4 h"])
+    assert list(s["counted"]) == ["all signals", "one at a time"] and list(s["trades"]) == [4, 3]
+    assert backtest.non_overlapping(trades.iloc[0:0], "ret 4 h").empty
+
+
+def test_backtest_with_no_signals_does_not_crash(cfg, tmp_path, monkeypatch, capsys):
+    import backtest
+    monkeypatch.setattr(backtest, "OUT_DIR", tmp_path)
+    idx = pd.date_range("2024-01-02 09:30", periods=400, freq="h", tz=ET)
+    flat = pd.DataFrame({"open": 100.0, "high": 100.0, "low": 100.0, "close": 100.0, "volume": 1.0}, index=idx)
+    monkeypatch.setattr(backtest, "candles", lambda u, y, r: {"1h": flat, "2h": flat, "4h": flat, "1d": flat})
+    monkeypatch.setattr(backtest, "walk", lambda cfg, bars, tf, start: ([], pd.Series(dtype="int64")))
+    assert backtest.main(["--tickers", "SPY", "--verify", "0"]) == 0
+    assert "No trades" in capsys.readouterr().out
 
 
 def test_backtest_walk_has_no_lookahead(cfg):

@@ -23,6 +23,8 @@ import datetime as dt
 import logging
 import math
 import re
+import sys
+import threading
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -51,12 +53,14 @@ class WebullError(RuntimeError):
 
 
 _client = None
+_client_lock = threading.RLock()     # the dashboard's check and chart windows log in from worker threads
 
 
 def reset_client() -> None:
     """Forget the cached client, so the next request logs in again."""
     global _client
-    _client = None
+    with _client_lock:
+        _client = None
 
 
 def load_credentials() -> dict:
@@ -107,6 +111,11 @@ def describe_error(exc: BaseException) -> str:
 
 def client(token_wait: int = SCAN_TOKEN_WAIT):
     """A logged-in Webull DataClient (cached for the life of the process)."""
+    with _client_lock:                   # one login at a time; later callers reuse it
+        return _make_client(token_wait)
+
+
+def _make_client(token_wait: int):
     global _client
     if _client is not None:
         return _client
@@ -172,7 +181,8 @@ def bars_frame(rows: list[dict], daily: bool) -> pd.DataFrame:
     if not recs:
         return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
     df = pd.DataFrame(recs)
-    idx = pd.DatetimeIndex(df.pop("time")).tz_convert(ET)
+    # one response can mix UTC (epoch numbers) and offset-carrying timestamps: normalise via UTC
+    idx = pd.DatetimeIndex(pd.to_datetime(df.pop("time"), utc=True)).tz_convert(ET)
     if daily:
         # a daily bar stamped 00:00 UTC lands on the previous evening in ET; keep its calendar date
         idx = pd.DatetimeIndex([(t + pd.Timedelta(days=1)) if t.hour >= 12 else t for t in idx]).normalize()
@@ -218,23 +228,33 @@ def fetch_bars(symbols: list[str], timeframe: str, count: int = 600, prepost: bo
     daily = span == "D"
     sessions = ["PRE", "RTH", "ATH"] if prepost and not daily else ["RTH"]
     count = max(1, min(int(count), MAX_COUNT))
+    todo = [s.upper() for s in dict.fromkeys(symbols) if s and s.strip()]
+    if not todo:
+        return {}                                   # nothing to fetch: don't log in
     data = client(token_wait)
     out: dict[str, pd.DataFrame] = {}
-    todo = [s.upper() for s in dict.fromkeys(symbols)]
     for category in ("US_ETF", "US_STOCK"):          # ETFs first; anything not found is retried as a stock
         if not todo:
             break
         for i in range(0, len(todo), BATCH_SIZE):
             chunk = todo[i:i + BATCH_SIZE]
             try:
-                res = data.market_data.get_batch_history_bar(
-                    chunk, category, span, count=str(count), trading_sessions=sessions)
-            except Exception as exc:
+                try:
+                    res = data.market_data.get_batch_history_bar(
+                        chunk, category, span, count=str(count), trading_sessions=sessions)
+                except Exception as exc:
+                    raise WebullError(describe_error(exc)) from None
+                if res.status_code != 200:
+                    raise WebullError(f"HTTP {res.status_code}: {str(res.text)[:200]}")
+            except WebullError as exc:
                 reset_client()
-                raise WebullError(describe_error(exc)) from None
-            if res.status_code != 200:
-                reset_client()
-                raise WebullError(f"HTTP {res.status_code}: {str(res.text)[:200]}")
+                if not out:
+                    raise                           # nothing fetched at all: the caller falls back
+                # keep what already arrived (e.g. every ETF) instead of throwing it all away;
+                # the missing symbols show up as "no candles" for just those tickers
+                print(f"Webull {category} request failed, keeping {len(out)} symbol(s) already fetched: {exc}",
+                      file=sys.stderr, flush=True)
+                return out
             for sym, df in parse_bars_response(res.json(), chunk, daily).items():
                 if not df.empty:
                     out[sym] = df
