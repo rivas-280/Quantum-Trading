@@ -21,6 +21,12 @@ def cfg():
     return scan.load_config(SKILL / "config.yaml")
 
 
+@pytest.fixture(autouse=True)
+def offline_vix(monkeypatch):
+    """The quick-short alert reads VIX; tests never hit the network for it."""
+    monkeypatch.setattr(scan, "latest_vix", lambda: 15.0)
+
+
 # ---------------------------------------------------------------- indicators
 
 def test_rsi_extremes():
@@ -262,6 +268,7 @@ def test_state_new_ongoing_upgrade_and_cooldown(cfg, tmp_path, monkeypatch):
 
 
 def test_notification_shows_all_timeframes_and_labels(cfg, tmp_path, monkeypatch):
+    cfg["slack"].update(levels=["SIGNAL"], long_requires_4h_lean=False)      # this test is about the format
     monkeypatch.setattr(scan, "STATE_FILE", tmp_path / "state.json")
     s = run_state(cfg, {"1h": ("WATCH", 3), "2h": (None, 1), "4h": (None, 0), "1d": (None, 0)}, 0)
     assert scan.build_notification(s, cfg) is None                       # WATCH not in levels
@@ -830,6 +837,7 @@ def webull_cfg(cfg):
 
 
 def test_scan_uses_webull_candles(cfg, monkeypatch):
+    cfg["multi_timeframe_short"]["enabled"] = False          # not what this test is about
     import webull_source as wb
     idx = pd.date_range("2026-10-01 09:30", periods=300, freq="h", tz=ET)
     close = pd.Series(100 + np.sin(np.arange(300) / 5), index=idx)
@@ -1358,6 +1366,7 @@ def test_vix_gate_for_bearish_setups(cfg, monkeypatch):
 
 
 def test_run_scan_blocks_bearish_setups_outside_vix_range(cfg, tmp_path, monkeypatch):
+    cfg["multi_timeframe_short"]["enabled"] = False          # not what this test is about
     rng = np.random.default_rng(5)
     idx = pd.date_range("2026-06-01 09:30", periods=600, freq="h", tz=ET)
     close = 100 + np.cumsum(rng.normal(0, 0.5, len(idx)))
@@ -1465,3 +1474,49 @@ def test_webull_3h_candles_are_built_from_1h(cfg, monkeypatch):
     data_cfg = {"source": "webull", "include_prepost": False}
     got = scan.load_bars("QQQ", ["1h", "3h"], data_cfg, None, pre)
     assert len(got["1h"]) == 70 and [t.strftime("%H:%M") for t in got["3h"].index[:3]] == ["09:30", "12:30", "15:30"]
+
+
+
+# ---------------------------------------------------------------- what goes to Slack: old rules long, new rules short
+
+def test_posting_rules_long_old_short_new(cfg, tmp_path, monkeypatch):
+    assert cfg["slack"]["directions"] == ["bull"] and cfg["slack"]["long_requires_4h_lean"] is True
+    assert set(cfg["slack"]["levels"]) == {"SIGNAL", "WATCH"} and cfg["multi_timeframe_short"]["enabled"] is True
+    assert cfg["rules"]["bollinger"].get("counts", True) is True          # long side keeps the 4-condition rules
+    monkeypatch.setattr(scan, "STATE_FILE", tmp_path / "state.json")
+    s = run_state(cfg, {"1h": ("WATCH", 3), "2h": (None, 1), "4h": (None, 0), "1d": (None, 0)}, 0)
+    bear = {**s["alerts"][0], "direction": "bear", "trade": []}
+    s["alerts"].append(bear)
+    checked = []
+    def fake_check(c, ticker, now=None):
+        checked.append(ticker)
+        return {"verdict": verdict, "met_with": 2, "met_against": 0, "enabled": 4, "candle_start": "x"}
+    monkeypatch.setattr(scan, "entry_check", fake_check)
+    verdict = "against"
+    scan.add_4h_checks(s, cfg)
+    assert checked == ["SOXX"] and scan.build_notification(s, cfg) is None   # long against the 4h; old short not posted
+    for a in s["alerts"]:
+        a.pop("check4h", None)
+    verdict = "with"
+    scan.add_4h_checks(s, cfg)
+    note = scan.build_notification(s, cfg)
+    assert note["count"] == 1 and "BULLISH" not in note["messages"][0]
+    lines = note["messages"][0].split("\n")
+    assert lines[3] == "4h chart (last completed candle) leans your way: upside 2/4 vs downside 0/4"
+    for a in s["alerts"]:
+        a.pop("check4h", None)
+    monkeypatch.setattr(scan, "entry_check", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no data")))
+    scan.add_4h_checks(s, cfg)                                               # check failed: posted, and says so
+    msg = scan.build_notification(s, cfg)["messages"][0]
+    assert "4h check unavailable this scan" in msg
+    cfg["slack"]["directions"] = ["bull", "bear"]                            # the old short alerts can come back
+    assert scan.build_notification(s, cfg)["count"] == 2
+
+
+def test_4h_check_only_runs_for_alerts_that_would_post(cfg, tmp_path, monkeypatch):
+    monkeypatch.setattr(scan, "STATE_FILE", tmp_path / "state.json")
+    s = run_state(cfg, {"1h": ("WATCH", 3), "2h": (None, 1), "4h": (None, 0), "1d": (None, 0)}, 0)
+    s = run_state(cfg, {"1h": ("WATCH", 3), "2h": (None, 1), "4h": (None, 0), "1d": (None, 0)}, 15)  # ongoing
+    monkeypatch.setattr(scan, "entry_check", lambda *a, **k: pytest.fail("no download for an ongoing alert"))
+    scan.add_4h_checks(s, cfg)
+    assert "check4h" not in s["alerts"][0]

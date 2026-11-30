@@ -979,9 +979,50 @@ def alert_message(a: dict, cfg: dict, timeframes: list[str]) -> str:
     if not bull and a.get("vix") is not None:
         fund_line += f" · VIX {a['vix']:.1f}"
     lines = [_timeframe_line(tf, a["timeframes"][tf], bull, rsi_len) for tf in order]
+    c4 = a.get("check4h")
+    if c4:
+        if c4.get("verdict"):
+            word = {"with": "leans your way", "against": "leans against you", "neutral": "is neutral"}[c4["verdict"]]
+            way, other = ("upside", "downside") if bull else ("downside", "upside")
+            fund_line += (f"\n4h chart (last completed candle) {word}: {way} {c4['met_with']}/{c4['enabled']} "
+                          f"vs {other} {c4['met_against']}/{c4['enabled']}")
+        else:
+            fund_line += "\n4h check unavailable this scan, so this alert wasn't filtered by it"
     if missing:
         lines.append(f"• {', '.join(missing)}: no data this scan")
     return "\n".join([head, where, fund_line, "", *lines, "", "_Screening alert, not financial advice._"])
+
+
+def _postable(a: dict, slack: dict) -> bool:
+    """A main-rule alert Slack should get: newly triggered at slack.levels, in one
+    of slack.directions, and (longs) the 4h chart leaning the same way."""
+    levels = set(slack.get("levels") or ["SIGNAL"])
+    if not any(a["triggers"][tf] in levels for tf in a["new_triggers"]):
+        return False
+    if a["direction"] not in set(slack.get("directions") or ["bull", "bear"]):
+        return False
+    if a["direction"] == "bull" and slack.get("long_requires_4h_lean"):
+        verdict = (a.get("check4h") or {}).get("verdict")
+        return verdict in ("with", None)          # None = check unavailable: posted, and the alert says so
+    return True
+
+
+def add_4h_checks(scan: dict, cfg: dict) -> None:
+    """Run the 4h-lean check for long alerts that are about to be posted (it
+    downloads the underlying's regular-hours 4h candles, so only for those)."""
+    slack = cfg.get("slack") or {}
+    if not slack.get("long_requires_4h_lean"):
+        return
+    for a in scan.get("alerts", []):
+        if a["direction"] != "bull" or "check4h" in a:
+            continue
+        if not _postable({**a, "check4h": {"verdict": "with"}}, slack):
+            continue
+        try:
+            c = entry_check(cfg, a["ticker"])
+            a["check4h"] = {k: c[k] for k in ("verdict", "met_with", "met_against", "enabled", "candle_start")}
+        except Exception as exc:
+            a["check4h"] = {"verdict": None, "error": f"{type(exc).__name__}: {exc}"[:200]}
 
 
 def build_notification(scan: dict, cfg: dict) -> dict | None:
@@ -989,9 +1030,7 @@ def build_notification(scan: dict, cfg: dict) -> dict | None:
     slack = cfg.get("slack") or {}
     if not slack.get("enabled") or not slack.get("channel_id"):
         return None
-    levels = set(slack.get("levels") or ["SIGNAL"])
-    fresh = [a for a in scan.get("alerts", [])
-             if any(a["triggers"][tf] in levels for tf in a["new_triggers"])]
+    fresh = [a for a in scan.get("alerts", []) if _postable(a, slack)]
     quick = [a for a in scan.get("mtf_alerts", []) if a["new"]]
     if not fresh and not quick:
         return None
@@ -1178,6 +1217,7 @@ def scan_once(cfg: dict, args) -> dict:
     scan = run_scan(cfg, only, now)
     apply_state(scan, cfg, use_state=not args.no_state, now=now)
     msgs = update_status(now, cfg, scan) if track else []
+    add_4h_checks(scan, cfg)
     scan["notify"] = combine_notify(cfg, msgs, build_notification(scan, cfg))
     return scan
 

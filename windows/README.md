@@ -150,9 +150,12 @@ or resumed. Closing the dashboard doesn't stop the scanner.
 - **ETF scanner paused / resumed**: when you press Pause or Start in the dashboard.
 - **SOXL position down 10.4%**: when a position in **My positions** passes -10% (then -20%, -30%...),
   with which way its 4h chart leans.
-- **QQQ · quick short setup (experimental)**: only if `multi_timeframe_short: enabled: true` in
-  `config.yaml`. Overbought (RSI / StochRSI / MACD) on at least 2 of the 1h, 2h and 3h charts while
-  VIX is 16 or lower, pointing to the inverse fund as a quick trade.
+- **Long alerts** (green): a 3-of-4 or 4-of-4 long setup on the ETF, posted only when its last completed
+  4h candle leans the same way (the alert shows the 4h line). Short setups from these rules are no
+  longer posted (`slack.directions` in `config.yaml`).
+- **QQQ · quick short setup (experimental)** (red): the short alerts. Overbought (RSI / StochRSI /
+  MACD) on at least 2 of the 1h, 2h and 3h charts while VIX is 16 or lower, pointing to the inverse
+  fund as a quick trade (`multi_timeframe_short` in `config.yaml`).
 - **ETF scanner now watching N of 30 ETFs**: when you change the list under **ETFs to scan** in the dashboard.
 - **ETF scanner stopped**: when it's closed normally or uninstalled.
 

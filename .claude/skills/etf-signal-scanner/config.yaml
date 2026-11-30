@@ -119,7 +119,7 @@ rules:
 # Backtest (SOXX/SPY/QQQ 2024-2026, inverse funds, +3% target / +1% after a day):
 # about +0.8% a trade with VIX <= 16; it lost money with VIX above 16.
 multi_timeframe_short:
-  enabled: false
+  enabled: true
   timeframes: [1h, 2h, 3h]
   min_conditions: 2
   min_charts: 2
@@ -133,7 +133,14 @@ slack:
   enabled: true
   channel_id: C0CF5LJJTTP            # #etf-scanner, Ethereal Exchange workspace
   channel_name: "#etf-scanner"
-  levels: [SIGNAL]                   # add WATCH to also post new near-misses
+  levels: [SIGNAL, WATCH]            # main-rule setups that are posted (WATCH = 3 of 4)
+  # Which main-rule setups go to Slack: bull = longs in the leveraged funds,
+  # bear = the original short rules. Shorts come from multi_timeframe_short (above)
+  # instead, which tested better.
+  directions: [bull]
+  # Long alerts only when the last completed regular-hours 4h candle of the ETF
+  # leans the same way (the "check before buying" test); the alert shows it.
+  long_requires_4h_lean: true
   # Also post when the scanner stops for the day (first skipped scan after the
   # session ends) and when market data stops / resumes downloading.
   status_messages: true
