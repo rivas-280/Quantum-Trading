@@ -9,6 +9,11 @@ look at. It can run in three ways:
 - inside Claude Code as a skill,
 - from any terminal as a plain Python script.
 
+Besides the long and short setups described below, the PC scanner also posts
+chart-pattern alerts graded by back-tests, a daily long method, "signal ended"
+notices, a morning market outlook, and a heartbeat to `#heartbeat`. All of
+these are covered in [section 4.5](#45-other-alerts-pattern-alerts-daily-method-outlook).
+
 > This is a screening tool, not financial advice. It never places trades.
 > Leveraged ETFs reset daily and lose value in choppy markets, so check every
 > setup yourself.
@@ -67,6 +72,14 @@ look at. It can run in three ways:
 - **`webull_source.py`** fetches candles from Webull's OpenAPI.
 - **`backtest.py`** replays years of history through the same rule code to
   measure how the alerts would have done.
+- **`pattern_alerts.py`** (with `patterns.py`, `setups.py`, `gaps.py` and
+  `trendlines.py`) finds chart patterns, setups and gaps. **`edges.py`** grades
+  each kind EDGE, WEAK EDGE or NO EDGE from the back-test table
+  `backtest_edges.json`, which the `backtest_*.py` scripts build.
+- **`daily_method.py`**, **`market_outlook.py`** and **`ma_moves.py`** handle
+  the daily long method, the morning outlook and the 20 MA move tracking.
+- **`snapshot.py`** draws the chart images attached to Slack alerts. These need a
+  Slack bot token; webhooks can't upload images.
 
 ## 2. What one scan does
 
@@ -92,10 +105,16 @@ look at. It can run in three ways:
 7. **Filter and post.** A new long alert is posted only if the 4h chart leans the
    same way (section 4.2). A new quick short is posted only while VIX ≤ 16.
    Messages go to Slack through the webhook.
-8. **Price your positions** and post a warning for any position that has crossed
+8. **Run the other alerts** on candles that just closed: pattern, setup and gap
+   alerts, the daily long method, "signal ended" notices, and 20 MA move
+   tracking (section 4.5).
+9. **Price your positions** and post a warning for any position that has crossed
    a loss level (section 6).
-9. **Write status** for the dashboard: a heartbeat, the last scan's results, and
-   the time of the next check.
+10. **Write status** for the dashboard: a heartbeat, the last scan's results, the
+    time of the next check, and every Slack post (for the Alert feed tab).
+
+Separately from the scans, the loop posts the morning outlook on weekdays from
+08:00 ET, and a "still alive" heartbeat to `#heartbeat` every 30 minutes.
 
 Outside 04:00-20:00 ET on weekdays the scan is skipped. The first skipped scan
 of the evening posts "Stopped for the day" with the time scans resume.
@@ -201,6 +220,48 @@ did worse:
 | Quick shorts | 47 trades, 83% won, +1.14% avg | 51 trades, 69% won, +0.53% avg |
 | Longs | 30 trades, 83% won, +1.50% avg, worst −3.0% | 99 trades, 88% won, +1.39% avg, worst −19.3% |
 
+### 4.5 Other alerts: pattern alerts, daily method, outlook
+
+These were built on the PC. Their back-test results come from that work: 30
+ETFs, regular-hours closed candles, 2022-2026.
+
+- **Pattern, setup and gap alerts.** These run when a regular-hours 1h, 4h or
+  daily candle closes:
+  - patterns: ranges, flags, pennants, triangles, wedges, channels, small
+    channels, and double tops and bottoms,
+  - setups: higher-low and lower-high retests, and head & shoulders legs,
+  - gaps: new daily gaps.
+
+  Each alert is tagged from the back-test table. **EDGE** means it beat an average
+  candle in both halves of the test, by 2+ standard errors over 20+ separate events.
+  **WEAK EDGE** means it beat the average but could still be luck. **NO EDGE**
+  means it didn't. EDGE and WEAK EDGE alerts are posted on their own with a chart.
+  NO EDGE ones are bundled into one grey "No edge in the back-test" message;
+  for 1h, that message comes once, after the 16:00 candle.
+- **Daily long method.** It posts four kinds of message:
+  - **setup**: on the daily chart, MACD is about to cross up, RSI 7 crosses
+    above RSI 14, StochRSI K crosses above D, after being oversold,
+  - **entry confirmed**: a 4h StochRSI cross up while 1h RSI 7 is above RSI 14,
+    within 3 days,
+  - **consider taking profit**: the daily StochRSI turns down from overbought,
+  - **exit**: the daily MACD crosses back down.
+
+  Back-test: 83 trades, 45% won, +1.8% average on the underlying.
+- **Signal ended.** An alerted setup that has been gone for 2 scans in a row gets
+  an "ended" message.
+- **Morning outlook** (weekdays, 08:00 ET). Pullback risk is scored from four
+  warning signs: the trend, VIX stress, credit (HYG/IEF), and weekly bearish
+  setups. It also says whether there's a monthly bottom setup.
+- **20 MA moves.** After each new signal, the scanner tracks how far price gets
+  back to the 20-period moving average. The dashboard's **20 MA moves** button
+  shows the hit rate.
+- **Heartbeat.** A one-line "alive" post to `#heartbeat` every 30 minutes, so a
+  silent channel means the PC is down.
+
+Each long alert also carries a "Back-test ·" line from the same table. That line
+counts *every* setup of its kind, before the 4h-lean filter, so it can read NO
+EDGE even though filtered longs tested well. The alert says so.
+
 ## 5. What gets posted to Slack
 
 | Message | When |
@@ -212,7 +273,12 @@ did worse:
 | **Stopped for the day** | the first skipped scan after 20:00 ET, with the time scans resume |
 | **Isn't getting market data / data is back** | half or more of the ETFs fail to download, and when that recovers |
 | **Webull data unavailable / back** | the scanner had to fall back to Yahoo (with the reason and the fix) |
-| **Paused / resumed** | you press Pause or Start in the dashboard |
+| **Paused / resumed / restarting** | you press Pause, Start or Restart in the dashboard |
+| 📈 **EDGE / WEAK EDGE pattern alert**, ⚪ **No edge** list | a pattern, setup or gap on a just-closed candle (section 4.5) |
+| 🌱 **Daily long setup**, ✅ **Entry confirmed**, 🟡 **Consider taking profit**, 🏁 **Exit** | the daily long method |
+| ✖ **SIGNAL ended** | an alerted setup gone for 2 scans |
+| **Morning outlook** | weekdays from 08:00 ET |
+| **ETF scanner alive** (in `#heartbeat`) | every 30 minutes, day and night |
 | **Now watching N of 30 ETFs** | you change the list under *ETFs to scan* |
 
 An example long alert:
@@ -230,6 +296,9 @@ Fund to look at: SOXL (3x leveraged)
 
 Screening alert, not financial advice.
 ```
+
+With a Slack **bot token** (`slack_bot_token.txt`, git-ignored), alerts are posted
+with a chart image of the timeframe that triggered.
 
 There are two ways the scanner posts:
 
@@ -301,13 +370,20 @@ Follow **[`windows/README.md`](windows/README.md)**. In short:
 3. The task runs `scan.py --loop --post-slack`. It starts at boot whether or not
    anyone logs in, and Task Scheduler restarts it within 15 minutes if it stops.
 
-To update the PC after changes are pushed, run this in an Administrator PowerShell:
+To update the PC after changes are pushed:
 
 ```powershell
 cd $HOME\Quantum-Trading
 git pull
-Stop-ScheduledTask "ETF Signal Scanner"; Start-ScheduledTask "ETF Signal Scanner"
 ```
+
+Then press **Restart** in the dashboard. A yellow bar in the dashboard also
+tells you when the running scanner is older than the files on disk. Without the
+dashboard, run this as administrator instead:
+`Stop-ScheduledTask "ETF Signal Scanner"; Start-ScheduledTask "ETF Signal Scanner"`.
+
+The PC must be on the `claude/stock-analysis-skill-mrenzx` branch. Run
+`git branch --show-current` to check.
 
 Other scripts: `windows\status.ps1` checks the scanner is running, and
 `windows\uninstall.ps1` removes it.
@@ -340,6 +416,10 @@ python scripts/scan.py --check SOXL,SOXS
 python scripts/scan.py --positions
 python scripts/scan.py --test-slack             # post one test message
 python scripts/scan.py --webull-login           # renew the Webull login
+python scripts/scan.py --outlook                # print the morning outlook now
+python scripts/scan.py --ma-moves               # how often signals reached the 20 MA
+python scripts/scan.py --test-heartbeat         # post one heartbeat
+python scripts/scan.py --test-chart SOXX:4h     # draw (and with a bot token, post) one chart
 python scripts/dashboard.py                     # the window
 ```
 
@@ -357,23 +437,38 @@ python scripts/dashboard.py                     # the window
 
 ## 10. The dashboard
 
-Double-click **ETF Scanner** on the desktop. It has:
+Double-click **ETF Scanner** on the desktop. Along the top are a status pill, the
+buttons **Start**, **Pause**, **Scan now** and **Restart**, and the buttons
+**ETFs to scan ▾**, **? Guide** (F1), **⚙ Settings**, **20 MA moves**,
+**Connect Webull** and **Open log**. Below them are six tiles: signals now,
+watches now, alerts today, next check, market data, and errors. A yellow bar
+appears when something needs you, for example when the scanner is running older
+code than what's on disk.
 
-- **Status**: running, scanning now, paused or not running, plus when the next
-  check is due.
-- **Last market scan**: a *Signals and watches* table, and an *All ETFs* table
-  covering 1h, 2h, 4h and daily (▲/▼ = setup and conditions met, ↑/↓ = which way
-  the candle leans).
-- **Charts**: double-click an ETF to open its candle chart with Bollinger Bands,
-  volume, RSI, StochRSI and MACD. Choose 15m, 1h, 2h, 4h or 1D; zoom, pan, and
-  hover to see values.
-- **Buttons**: Start, Pause, Scan now, Open log, and Connect Webull.
-- **ETFs to scan ▾**: choose which ETFs are scanned and alerted on. The choice is
-  remembered.
-- **Check before buying** and **My positions**: see sections 7 and 6.
+The tabs:
 
-The dashboard and the scanner communicate only through `state/*.json`, written
-atomically. Closing the dashboard doesn't stop the scanner.
+- **Live**: the *Signals and watches* table, with what the back-test says about
+  each, and signals that ended today in grey. Below it, every ETF on 1h, 2h, 4h
+  and daily (▲/▼ = setup and conditions met, ↑/↓ = which way the candle leans),
+  with its latest breakouts. You can search and sort. Double-click a row for its
+  candle chart.
+- **Check & positions**: the 4h-lean check (section 7) and **My positions**
+  (section 6).
+- **Alert feed**: every message sent to Slack, with its chart.
+- **Back-test scorecard**: every rule, graded EDGE, WEAK EDGE or NO EDGE.
+- **Health**: process, data source, Slack, how fresh the code is, the back-test
+  table, the log, and last scan errors.
+
+**⚙ Settings** chooses what is posted: alert timeframes and directions, "signal
+ended" messages, charts, the daily method, pattern alerts, the RSI rule, the
+outlook and the heartbeat. Choices are saved in `state/settings.json` and
+override `config.yaml` from the next scan, with no restart needed.
+
+**ETFs to scan ▾** limits which ETFs are scanned and alerted on. The choice is
+remembered.
+
+The dashboard and the scanner communicate only through `state/*.json`. Closing
+the dashboard doesn't stop the scanner.
 
 ## 11. Configuration
 
@@ -390,12 +485,21 @@ scheduled task. The main settings:
 | `data.include_prepost` | true | include pre-market and after-hours candles |
 | `data.closed_bars_only` | false | false = judge the still-forming candle too |
 | `rules.rsi` / `rules.stochrsi` | 30 / 70 | oversold / overbought levels |
+| `rules.rsi.require` | all | `all` = RSI 7 and 14 both past the level (what the back-tests used); `lead` = RSI 7 past 30/70 with RSI 14 past 40/60; `any` |
 | `rules.macd` | 2 / 2 / 1 | converging bars / lookahead bars / bars since cross |
 | `rules.bollinger.mode` / `counts` | touch / true | touch, close or cross; whether the band is a condition or information only |
 | `rules.signal_min_conditions` / `watch_min_conditions` | 4 / 3 | conditions needed for SIGNAL / WATCH |
 | `rules.bearish_vix` | off | VIX range for the original bearish rules |
 | `multi_timeframe_short` | on, `[1h,2h,3h]`, 2, 2, 16 | quick-short: charts, conditions per chart, charts needed, VIX limit |
-| `slack.levels` / `directions` | `[SIGNAL, WATCH]` / `[bull]` | what the main rules post |
+| `slack.levels` | `[SIGNAL, WATCH]` | which levels of the main rules post |
+| `slack.alert_timeframes` / `alert_directions` | all four / `[bull]` | which timeframes and directions post (also in Settings) |
+| `slack.lost_messages` / `lost_after_scans` | true / 2 | "signal ended" messages |
+| `slack.charts` | true | chart images (needs the bot token) |
+| `heartbeat` | on, every 30 min, `#heartbeat` | the "alive" post |
+| `daily_method` | on | the daily long method |
+| `outlook` | on, 08:00 | the morning outlook |
+| `pattern_alerts` | on, 1h / 4h / daily | pattern, setup and gap alerts, and whether NO EDGE ones are listed |
+| `ma_moves` | on | 20 MA move tracking |
 | `slack.long_requires_4h_lean` | true | the 4h-lean filter |
 | `slack.status_messages` | true | started, stopped, data-problem notices |
 | `positions.loss_alert_pct` / `repeat_every_pct` | 10 / 10 | position loss alerts |
@@ -425,6 +529,21 @@ python scripts/backtest.py --tickers SOXX,SPY,QQQ --years 3 --verify 25
 
 Results go to `analysis/backtest/`, which is git-ignored.
 
+The PC's back-tests are in the other `backtest_*.py` scripts:
+
+| Script | What it tests |
+|---|---|
+| `backtest_signals.py` | the signal rules |
+| `backtest_patterns.py` | chart patterns |
+| `backtest_structures.py` | swing setups and weekly channels |
+| `backtest_gaps.py` | gaps |
+| `backtest_exits.py` | the daily method and its exits |
+| `backtest_outlook.py` | the morning outlook |
+| `backtest_filters.py`, `backtest_method.py` | filters, and your own MACD / Bollinger method |
+
+They write `backtest_edges.json`, the table behind the EDGE / NO EDGE tags.
+`replay_check.py` confirms they have no look-ahead.
+
 The rule changes came from these findings (SOXX, SPY, QQQ, 2024-2026, regular
 hours, trading the 3x funds, after costs):
 
@@ -450,15 +569,21 @@ Market regimes change.
 ```
 .claude/skills/etf-signal-scanner/
   SKILL.md              instructions Claude follows for /etf-signal-scanner
-  config.yaml           every setting (rules, data, Slack, universe)
-  requirements.txt      Python packages
+  config.yaml           every setting (rules, data, Slack, alerts, universe)
+  backtest_edges.json   back-test verdicts behind the EDGE / NO EDGE tags
+  docs/guide.html       the illustrated guide opened by the dashboard's ? Guide button
+  requirements.txt      Python packages (requirements-dev.txt adds pytest)
   scripts/
     scan.py             the scanner: data, indicators, rules, state, Slack, positions, --loop
     webull_source.py    Webull OpenAPI candles (login, batching, UTC times)
-    dashboard.py        Tk dashboard
-    chart.py            candlestick chart window
-    backtest.py         walk-forward backtest
-tests/test_scanner.py   unit tests (indicators, rules, alerts, state, loop, positions, dashboard)
+    dashboard.py        Tk dashboard;  chart.py: candle chart window;  snapshot.py: Slack chart images
+    pattern_alerts.py   pattern / setup / gap alerts  (patterns.py, setups.py, gaps.py, trendlines.py)
+    edges.py            reads backtest_edges.json: EDGE / WEAK EDGE / NO EDGE
+    daily_method.py     daily long method;  market_outlook.py: morning outlook;  ma_moves.py: 20 MA moves
+    backtest.py         walk-forward backtest of the long / short alert rules (section 12)
+    backtest_*.py       the PC's back-tests;  replay_check.py: look-ahead check;  pattern_gallery.py
+  tests/test_scanner.py tests for the pattern / edge / feed code
+tests/test_scanner.py   tests for the scanner, rules, alerts, state, loop, positions, dashboard
 windows/
   README.md             step-by-step PC install
   install.ps1 / status.ps1 / uninstall.ps1
@@ -478,7 +603,12 @@ All of these live under `.claude/skills/etf-signal-scanner/`:
 | `state/positions.json` / `position_alerts.json` | your positions, and which loss levels were already posted |
 | `slack_webhook_url.txt` | the webhook URL (secret) |
 | `webull_credentials.yaml` | Webull App Key and Secret (secret) |
-| `logs/scanner.log` | the scanner's log |
+| `state/settings.json` | choices made in the dashboard's Settings (override config.yaml) |
+| `state/alert_feed.jsonl` | every Slack post, for the Alert feed tab |
+| `state/pattern_alerts.json`, `daily_method.json`, `outlook.json`, `ma_moves.json` | what each alert type already posted or is following |
+| `state/scanner.lock` | stops two scanners running at once |
+| `slack_bot_token.txt` / `slack_heartbeat_webhook_url.txt` | bot token for chart images / #heartbeat webhook (secrets) |
+| `logs/scanner.log`, `logs/ma_moves.csv` | the scanner's log; finished 20 MA moves |
 | `.venv/` | the Python environment on the PC |
 
 `analysis/` (backtest output and any personal trade analysis) is also
@@ -488,7 +618,9 @@ git-ignored. Keep personal P&L out of the repo.
 
 ```bash
 pip install -r .claude/skills/etf-signal-scanner/requirements.txt pytest
-python -m pytest -q tests          # dashboard tests need a display (on Linux: xvfb-run -a python -m pytest -q tests)
+python -m pytest -q tests                                        # scanner, rules, alerts, dashboard
+cd .claude/skills/etf-signal-scanner && python -m pytest -q tests  # pattern / edge / feed code
+# dashboard tests need a display (on Linux: xvfb-run -a python -m pytest -q tests)
 ```
 
 The tests run offline: VIX and market data are stubbed.
@@ -503,7 +635,9 @@ The tests run offline: VIX and market data are stubbed.
 | No quick-short alerts for days | VIX is above 16 (by design), or VIX couldn't be fetched (see the errors in the log or the JSON). |
 | A long setup on the dashboard but nothing in Slack | The 4h chart didn't lean your way, or the trigger isn't new. |
 | Every alert posted twice | A Claude Code loop and the PC are both running. Stop one. |
-| Settings change has no effect | Restart the scheduled task after editing `config.yaml`. |
+| `git pull` says "Already up to date" but nothing changed | The PC is on another branch: `git checkout claude/stock-analysis-skill-mrenzx`, then `git pull`. |
+| Alerts arrive without a chart | No Slack bot token, or the bot isn't in the channel. See `windows/README.md`. |
+| Settings change has no effect | `config.yaml` edits need **Restart**. Dashboard Settings apply from the next scan, and they override `config.yaml`. |
 
 ## 17. Limitations
 

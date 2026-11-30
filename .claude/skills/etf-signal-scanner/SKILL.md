@@ -63,6 +63,23 @@ thresholds, lengths, timeframes, the loop interval and the ticker universe
      leveraged or inverse leveraged with its multiple (e.g. "SOXL 3x leveraged").
    - Then new WATCH items in one line each: ticker, timeframes, missing condition.
    - Ongoing alerts (`"new": false`) as one compact line, and `cleared` keys if any.
+   - Signals that ended (`lost`: one per ticker + direction, with the timeframes
+     in `lost` where it ended and the ones `still` signaling) in one line each.
+   - If `ma_moves.closed` is non-empty: one line each for moves back to the 20 MA
+     that finished (reached it after N candles, or missed with the best % of the way),
+     plus `ma_moves.summary` (hits of signals). `scan.py --ma-moves` prints the full report.
+   - If `pattern_alerts` is present: one line for each entry in `pattern_alerts.edge`
+     and `pattern_alerts.weak` (chart-pattern / setup / gap alerts the back-tests flag
+     EDGE or WEAK EDGE), then the count of `no_edge` ones (listed in one Slack message;
+     1h ones are held for a single message after the 16:00 candle) and whether the
+     weekly channel / wedge digest went out. Small channels (a tight 5-15 candle pause
+     after a sharp run, 1h only, `pattern_alerts.small_channels`) post on their own with a
+     chart even though all four kinds are NO EDGE. These come from pattern_alerts.py on
+     regular-hours 1h / 4h / daily candles that just closed; the flags come from
+     backtest_edges.json (edges.py). EDGE = beat its comparison in both halves of the
+     back-test AND 2+ standard errors clear over 20+ separate events (alerts close
+     together count as one); WEAK EDGE = beat it, but the margin could still be luck.
+     Say which it is; never describe a WEAK EDGE or NO EDGE alert as proven.
    - If there are no alerts: one line, e.g. "No setups on 30 ETFs (1h/2h/4h/D)."
    - Mention `errors` briefly (ticker, timeframe, reason) if present; do not retry them.
    Keep looping reports short: a few lines unless something new fired.
@@ -73,9 +90,26 @@ thresholds, lengths, timeframes, the loop interval and the ticker universe
    needed), then add the message links to your report. Send only when `notify`
    is present: the scanner already limits it to tickers with a timeframe that is
    newly triggered at the levels in `config.yaml` → `slack.levels` (ongoing
-   alerts are never re-posted), plus one-off status messages (stopped for the
+   alerts are never re-posted), a "signal ended" message for each entry in
+   `lost` (`notify.lost_count` of them, last), plus one-off status messages (stopped for the
    day, market data failing, data back; `notify.status_count` of them, first). If a send fails, say so in one line and carry
    on; do not retry or post elsewhere.
+   `notify.pattern_count` of the messages (before the method ones) are pattern alerts:
+   one per EDGE / WEAK EDGE alert (with a chart), one "no edge" summary, and on the first
+   scan after Friday's close the weekly channels and wedges digest (rated on the next 3
+   weeks) plus one weekly chart per flagged ETF (`pattern_alerts` in config.yaml).
+   Signal alerts and daily-method posts carry their own "Back-test ·" line from the same table.
+   `notify.method_count` of the messages (last) come from the daily long method
+   (setup / entry confirmed / take profit / exit, `daily_method` in the output);
+   `slack.alert_timeframes` / `alert_directions` limit which signal alerts are in
+   `notify` (default all four timeframes, bullish only); longs also need the 4h chart
+   to lean the same way (`slack.long_requires_4h_lean`, the alert shows the 4h line).
+   Shorts come from `mtf_alerts` (the quick-short alert, VIX <= 16) instead.
+   Dashboard settings in `state/settings.json` override config.yaml at every scan.
+   `notify.charts` (and `notify.images` when the scanner posts directly with a bot
+   token) describe the chart for each alert; via the connector, post the text messages only.
+   The morning market outlook (monthly + weekly, `scan.py --outlook`) is posted by the
+   Windows scanner itself on weekday mornings; don't post it from a scan report.
    Never post when the market is closed or when `notify` is null.
 
 5. Do not place trades or tell the user to buy anything. Present setups as
@@ -146,7 +180,9 @@ edit `config.yaml` (it is commented) rather than the script. Useful knobs:
 - `rules.window_bars`: 1 (default) judges RSI/StochRSI/band on the current candle
   only, including the still-forming one; N > 1 also accepts extremes from the
   previous N-1 candles.
-- `rules.rsi.require`: `all` (RSI 7 **and** 14) or `any`.
+- `rules.rsi.require`: `all` (default: RSI 7 **and** 14, what the long and quick-short
+  back-tests used), `lead` (RSI 7 past 30/70 with RSI 14 past
+  `lean_oversold`/`lean_overbought`, 40/60) or `any`.
 - `rules.macd.lookahead_bars` / `max_bars_since_cross`: how close or how recent the cross must be.
 - `rules.bollinger.mode`: `touch` (wick), `close`, or `cross`.
 - `scan_targets`: `underlying` (default), `leveraged`, or `both`.
@@ -154,4 +190,21 @@ edit `config.yaml` (it is commented) rather than the script. Useful knobs:
 - `slack.status_messages`: post when the scanner stops for the day and when
   market data stops or resumes (default true).
 - `slack.channel_id` / `slack.levels` / `slack.enabled`: where Slack alerts go, which
-  levels trigger them (`[SIGNAL]` by default, add `WATCH` for near-misses), or turn them off.
+  levels trigger them (`[SIGNAL, WATCH]` by default), or turn them off.
+
+## Checks and upkeep
+
+- **Tests:** `.venv/Scripts/python.exe -m pytest tests -q` from the skill folder (fast, no
+  network): split adjustment, the edge rules, alert timing and wording, the alert feed.
+  Run them after changing scan.py, edges.py or pattern_alerts.py.
+- **No look-ahead:** `python scripts/replay_check.py` must end with "No look-ahead found"
+  after any change to patterns.py, setups.py, gaps.py or trendlines.py.
+- **Edge table:** each back-test rebuilds `backtest_edges.json`; `python scripts/edges.py`
+  rebuilds it from the saved event files and prints what is EDGE / WEAK.
+- **Dashboard:** `scripts/dashboard.py` (desktop shortcut "ETF Scanner"). Tabs: Live,
+  Alert feed (every Slack post, from `state/alert_feed.jsonl`), Back-test scorecard and
+  Health. A yellow bar says when the running scanner is older than the files on disk;
+  its Restart button reloads it (the scanner only loads code and config.yaml at start).
+- **Splits:** a close-to-open gap within 5% of a whole split ratio rescales the earlier
+  candles (`scan.adjust_splits`); any other jump over `data.max_bar_change` skips that
+  timeframe with an error.

@@ -8,7 +8,7 @@
   What it does (safe to run again; it updates the existing install):
     1. Finds Python 3.11+ (offers to install it with winget if missing)
     2. Creates a private Python environment and installs the scanner's packages
-    3. Saves your Slack webhook URL and posts a test message
+    3. Saves your Slack webhook URL and posts test messages (#etf-scanner, #heartbeat)
     4. Saves your Webull OpenAPI App Key/Secret and connects to Webull (approve it in the Webull app)
     5. Optionally stops this PC from sleeping while plugged in
     6. Registers the scheduled task "ETF Signal Scanner", which starts the scanner
@@ -110,6 +110,31 @@ Set-Content -Path $Webhook -Value $current -NoNewline -Encoding ascii
 & $Py $Script --test-slack
 if ($LASTEXITCODE -ne 0) { Fail "Slack test post failed. Check the webhook URL and run the installer again." }
 
+# Bot token (optional): lets alerts carry a chart image; webhooks can't upload files.
+$BotToken = Join-Path $Skill "slack_bot_token.txt"
+$haveBot = (Test-Path $BotToken) -and ((Get-Content $BotToken -Raw).Trim() -match '^xoxb-')
+if ($haveBot) {
+    $ans = Read-Host "A Slack bot token is already saved (chart images). Replace it? (y/N)"
+    if ($ans -eq "y") { $haveBot = $false }
+}
+if (-not $haveBot) {
+    Write-Host "Optional: paste the ETF Scanner app's Bot User OAuth Token (xoxb-..., scopes files:write + chat:write)"
+    Write-Host "so signal alerts come with a chart. Press Enter to skip. (Typed hidden.)"
+    $sec = Read-Host "Bot token" -AsSecureString
+    $tok = [Runtime.InteropServices.Marshal]::PtrToStringAuto([Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)).Trim()
+    if ($tok -match '^xoxb-') {
+        Set-Content -Path $BotToken -Value $tok -NoNewline -Encoding ascii
+        & $Py $Script --test-chart SPY:1h
+        if ($LASTEXITCODE -ne 0) { Write-Host "Chart test failed; alerts still post as text. See windows\README.md." -ForegroundColor Yellow }
+    } elseif ($tok) { Write-Host "That isn't a bot token (should start with xoxb-); skipped." -ForegroundColor Yellow }
+    else { Write-Host "Skipped: alerts post as text." }
+}
+
+# Heartbeat: the #heartbeat webhook if saved, else the bot token, else the alert webhook.
+& $Py $Script --test-heartbeat
+if ($LASTEXITCODE -ne 0) { Write-Host "Heartbeat test post failed; alerts still work. See windows\README.md." -ForegroundColor Yellow }
+else { Write-Host "Check that the heartbeat test landed in #heartbeat (not #etf-scanner)." }
+
 # ------------------------------------------------------------------ 4. Webull
 Step 4 "Webull market data"
 $WebullCreds = Join-Path $Skill "webull_credentials.yaml"
@@ -166,7 +191,11 @@ if ($ans -ne "n") {
 # ------------------------------------------------------------------ 6. scheduled task
 Step 6 "Registering the scheduled task '$TaskName'"
 New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
-$cmdLine  = "`"$Py`" -u `"$Script`" --loop --post-slack >> `"$Log`" 2>&1"
+# Each time the scanner starts (boot, crash, or the dashboard's Restart) the log is first
+# moved to scanner.log.1 if it has passed 5 MB, so it can't grow without limit. It can't
+# be trimmed while the scanner runs: cmd holds it open.
+$rotate   = "(for %F in (`"$Log`") do @if %~zF GTR 5242880 move /y `"$Log`" `"$Log.1`" >nul)"
+$cmdLine  = "$rotate & `"$Py`" -u `"$Script`" --loop --post-slack >> `"$Log`" 2>&1"
 $action   = New-ScheduledTaskAction -Execute "cmd.exe" -Argument "/c `"$cmdLine`"" -WorkingDirectory $Repo
 $triggers = @(
     (New-ScheduledTaskTrigger -AtStartup),

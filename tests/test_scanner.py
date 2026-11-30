@@ -27,6 +27,22 @@ def offline_vix(monkeypatch):
     monkeypatch.setattr(scan, "latest_vix", lambda: 15.0)
 
 
+@pytest.fixture(autouse=True)
+def _private_move_log(tmp_path, monkeypatch):
+    """Keep every test away from the real state/ma_moves.json and logs/ma_moves.csv."""
+    monkeypatch.setattr(scan.ma_moves, "STORE_FILE", tmp_path / "ma_moves.json")
+    monkeypatch.setattr(scan.ma_moves, "LOG_FILE", tmp_path / "ma_moves.csv")
+    # ...and from the real Slack bot token / heartbeat webhook / chart folder
+    monkeypatch.setattr(scan, "BOT_TOKEN_FILE", tmp_path / "no_bot_token.txt")
+    monkeypatch.setattr(scan, "HEARTBEAT_WEBHOOK_FILE", tmp_path / "no_hb_webhook.txt")
+    monkeypatch.delenv("SLACK_BOT_TOKEN", raising=False)
+    monkeypatch.delenv("SLACK_HEARTBEAT_WEBHOOK_URL", raising=False)
+    import snapshot
+    monkeypatch.setattr(snapshot, "CHART_DIR", tmp_path / "charts")
+    monkeypatch.setattr(scan.daily_method, "STORE_FILE", tmp_path / "daily_method.json")
+    monkeypatch.setattr(scan, "SETTINGS_FILE", tmp_path / "settings.json")
+
+
 # ---------------------------------------------------------------- indicators
 
 def test_rsi_extremes():
@@ -242,7 +258,9 @@ def scan_with(levels: dict, ticker="SOXX"):
 
 def run_state(cfg, levels, minute):
     s = scan_with(levels)
-    scan.apply_state(s, cfg, True, dt.datetime(2026, 11, 5, 10, minute, tzinfo=ET))
+    now = dt.datetime(2026, 11, 5, 10, minute, tzinfo=ET)
+    s["scanned_at"] = now.isoformat(timespec="seconds")
+    scan.apply_state(s, cfg, True, now)
     return s
 
 
@@ -264,11 +282,97 @@ def test_state_new_ongoing_upgrade_and_cooldown(cfg, tmp_path, monkeypatch):
     run_state(cfg, {"1h": quiet, "2h": quiet, "4h": quiet, "1d": quiet}, 51)
     s = scan_with({"1h": quiet, "2h": quiet, "4h": quiet, "1d": quiet})
     scan.apply_state(s, cfg, True, dt.datetime(2026, 11, 5, 12, 0, tzinfo=ET))
-    assert s["cleared"] == ["SOXX:bull:1h", "SOXX:bull:4h"]
+    assert s["cleared"] == [] and s["lost"][0]["lost"] == ["1h", "4h"]  # "ended" first
+    s = scan_with({"1h": quiet, "2h": quiet, "4h": quiet, "1d": quiet})
+    scan.apply_state(s, cfg, True, dt.datetime(2026, 11, 5, 12, 15, tzinfo=ET))
+    assert s["cleared"] == ["SOXX:bull:1h", "SOXX:bull:4h"] and s["lost"] == []
+
+
+QUIET, WATCH, SIG = (None, 0), ("WATCH", 3), ("SIGNAL", 4)
+
+
+def test_signal_lost_after_two_scans_then_new_again(cfg, tmp_path, monkeypatch):
+    cfg["slack"].update(alert_timeframes=["1h", "2h", "4h", "1d"], alert_directions=["bull", "bear"],
+                        levels=["SIGNAL"], long_requires_4h_lean=False)      # SIGNAL -> WATCH counts as ended
+    monkeypatch.setattr(scan, "STATE_FILE", tmp_path / "state.json")
+    run_state(cfg, {"1h": SIG, "4h": SIG, "1d": QUIET}, 0)
+    s = run_state(cfg, {"1h": WATCH, "4h": SIG, "1d": QUIET}, 15)       # 1st scan without it
+    assert s["lost"] == [] and scan.build_notification(s, cfg) is None
+    s = run_state(cfg, {"1h": WATCH, "4h": SIG, "1d": QUIET}, 30)       # 2nd -> ended
+    (g,) = s["lost"]
+    assert (g["ticker"], g["direction"], g["level"], g["lost"], g["still"]) == (
+        "SOXX", "bull", "SIGNAL", ["1h"], {"4h": "SIGNAL"})
+    note = scan.build_notification(s, cfg)
+    assert note["count"] == 1 and note["lost_count"] == 1
+    msg = note["messages"][0]
+    assert "BULLISH SIGNAL ended: SOXX" in msg and "gone on 1h" in msg
+    assert "signal since 10:00 ET (30m)" in msg
+    assert "• 1h: now WATCH 3/4, Bollinger no longer met" in msg
+    assert "Still a SIGNAL on 4h." in msg and "Leveraged: **SOXL (3x leveraged)**" in msg
+    assert "| 1h ★ |" in msg and "| 4h |" in msg
+    s = run_state(cfg, {"1h": WATCH, "4h": SIG, "1d": QUIET}, 45)
+    assert s["lost"] == []                                               # posted once
+    s = run_state(cfg, {"1h": SIG, "4h": SIG, "1d": QUIET}, 50)
+    assert s["alerts"][0]["new_triggers"] == ["1h"]                      # back -> new again
+    run_state(cfg, {"1h": SIG, "4h": QUIET, "1d": QUIET}, 51)
+    s = run_state(cfg, {"1h": SIG, "4h": QUIET, "1d": QUIET}, 52)
+    msg = scan.build_notification(s, cfg)["messages"][0]
+    assert "gone on 4h" in msg and "• 4h: now 0/4, none of the conditions met" in msg
+    s = run_state(cfg, {"1h": QUIET, "4h": QUIET, "1d": QUIET}, 53)
+    s = run_state(cfg, {"1h": QUIET, "4h": QUIET, "1d": QUIET}, 54)
+    assert "No bullish SIGNAL left on any timeframe." in scan.build_notification(s, cfg)["messages"][0]
+
+
+def test_one_scan_flicker_and_missing_data_dont_end_a_signal(cfg, tmp_path, monkeypatch):
+    monkeypatch.setattr(scan, "STATE_FILE", tmp_path / "state.json")
+    run_state(cfg, {"1h": SIG, "4h": QUIET}, 0)
+    run_state(cfg, {"1h": QUIET, "4h": QUIET}, 15)                       # dips out once
+    s = run_state(cfg, {"1h": SIG, "4h": QUIET}, 30)                     # back: not new, not lost
+    assert not s["alerts"][0]["new"] and s["lost"] == []
+    s = run_state(cfg, {"1h": QUIET, "4h": QUIET}, 45)
+    assert s["lost"] == []                                               # miss count restarted
+    for minute in (50, 55, 59):                                          # SOXX failed to download
+        s = {"timeframes": ["1h", "4h"], "results": []}
+        scan.apply_state(s, cfg, True, dt.datetime(2026, 11, 5, 10, minute, tzinfo=ET))
+        assert s["lost"] == []
+    s = scan_with({"4h": QUIET})                                         # 1h missing this scan
+    scan.apply_state(s, cfg, True, dt.datetime(2026, 11, 5, 11, 0, tzinfo=ET))
+    assert s["lost"] == []
+    s = scan_with({"1h": QUIET, "4h": QUIET})                            # 2nd real miss -> ended
+    scan.apply_state(s, cfg, True, dt.datetime(2026, 11, 5, 11, 15, tzinfo=ET))
+    assert s["lost"][0]["lost"] == ["1h"]
+
+
+def test_lost_after_scans_one_legacy_state_and_switch_off(cfg, tmp_path, monkeypatch):
+    cfg["slack"].update(alert_timeframes=["1h", "2h", "4h", "1d"], alert_directions=["bull", "bear"])
+    monkeypatch.setattr(scan, "STATE_FILE", tmp_path / "state.json")
+    # state written before "alerted" existed: a SIGNAL entry counts as alerted
+    (tmp_path / "state.json").write_text(json.dumps({"active": {"SOXX:bull:1h": {
+        "level": "SIGNAL", "first_seen": "2026-11-05T09:00:00-05:00", "last_seen": "2026-11-05T09:45:00-05:00"}}}))
+    cfg["slack"]["lost_after_scans"] = 1
+    s = run_state(cfg, {"1h": QUIET}, 0)
+    assert s["lost"][0]["lost"] == ["1h"] and s["lost"][0]["since"] == "2026-11-05T09:00:00-05:00"
+    assert "signal since 09:00 ET (1h 00m)" in scan.build_notification(s, cfg)["messages"][0]
+    run_state(cfg, {"1h": SIG}, 15)
+    s = run_state(cfg, {"1h": QUIET}, 30)
+    cfg["slack"]["lost_messages"] = False
+    assert s["lost"] and scan.build_notification(s, cfg) is None
+    assert "ENDED  SOXX bullish SIGNAL on 1h  (still: nothing)" in scan.format_text(
+        {**s, "scanned_at": "x", "tickers_scanned": 1, "errors": []}, cfg, False)
+
+
+def test_recent_lost_keeps_today_newest_first():
+    old = {"ticker": "QQQ", "ended_at": "2026-11-04T15:00:00-05:00"}
+    earlier = {"ticker": "SPY", "ended_at": "2026-11-05T09:45:00-05:00"}
+    out = scan.merge_recent_lost([earlier, old], [{"ticker": "SOXX"}], "2026-11-05T10:30:00-05:00")
+    assert [g["ticker"] for g in out] == ["SOXX", "SPY"]
+    assert out[0]["ended_at"] == "2026-11-05T10:30:00-05:00"
+    assert len(scan.merge_recent_lost([], [{"ticker": str(i)} for i in range(30)], "2026-11-05T10:30:00-05:00")) == 20
 
 
 def test_notification_shows_all_timeframes_and_labels(cfg, tmp_path, monkeypatch):
-    cfg["slack"].update(levels=["SIGNAL"], long_requires_4h_lean=False)      # this test is about the format
+    cfg["slack"].update(levels=["SIGNAL"], long_requires_4h_lean=False,
+                        alert_timeframes=["1h", "2h", "4h", "1d"], alert_directions=["bull", "bear"])      # this test is about the format
     monkeypatch.setattr(scan, "STATE_FILE", tmp_path / "state.json")
     s = run_state(cfg, {"1h": ("WATCH", 3), "2h": (None, 1), "4h": (None, 0), "1d": (None, 0)}, 0)
     assert scan.build_notification(s, cfg) is None                       # WATCH not in levels
@@ -318,8 +422,9 @@ def test_alert_message_bearish_watch_and_missing_conditions(cfg):
     assert "Funds to look at: **SQQQ** (3x inverse leveraged), **QID** (2x inverse leveraged)" in msg
     assert "watch · RSI 75 · StochRSI 96 · MACD just crossed down · pierced upper band · RSI not high enough" in msg
     assert "watch · RSI 75 · StochRSI 96 · pierced upper band · MACD not turning yet" in msg
-    assert msg.split("\n")[-4].endswith("· RSI 75 · StochRSI 96 · MACD crossed earlier")   # 1d: short, no level
-    assert msg.split("\n")[-3] == "• 2h: no data this scan"                                 # said, not dropped
+    lines = msg.split("\n")
+    gap = lines.index("• 2h: no data this scan")                                 # said, not dropped
+    assert lines[gap - 1].endswith("· RSI 75 · StochRSI 96 · MACD crossed earlier")   # 1d: short, no level
     a["trade"] = []
     assert "No inverse leveraged fund mapped for QQQ" in scan.alert_message(a, cfg, ["1h", "4h", "1d"])
 
@@ -552,9 +657,10 @@ def test_scan_summary_for_dashboard(cfg):
 
 def test_control_and_atomic_write(tmp_path, monkeypatch):
     monkeypatch.setattr(scan, "CONTROL_FILE", tmp_path / "state" / "control.json")
-    assert scan.read_control() == {"paused": False, "scan_now": None, "tickers": None}   # no file = running, all ETFs
+    assert scan.read_control() == {"paused": False, "scan_now": None, "tickers": None,
+                                  "restart": None}   # no file = running, all ETFs
     scan.write_json_atomic(scan.CONTROL_FILE, {"paused": True, "scan_now": "t1", "tickers": ["soxx", " SPY ", "SPY"]})
-    assert scan.read_control() == {"paused": True, "scan_now": "t1", "tickers": ["SOXX", "SPY"]}
+    assert scan.read_control() == {"paused": True, "scan_now": "t1", "tickers": ["SOXX", "SPY"], "restart": None}
     assert [p.name for p in scan.CONTROL_FILE.parent.iterdir()] == ["control.json"]   # no temp left
 
 
@@ -565,8 +671,11 @@ def test_pause_resume_messages(cfg):
 
 
 def loop_harness(cfg, tmp_path, monkeypatch, steps, paused_at_start=False, seen_tickers=None, start_control=None,
-                 post_fails=False):
+                 post_fails=False, hb_url=None, urls=None):
     """Run run_loop with fake scans; each time.sleep runs the next step, then Ctrl-C."""
+    monkeypatch.setattr(scan, "heartbeat_target", lambda c: ("webhook", hb_url) if hb_url else None)
+    monkeypatch.setattr(scan, "bot_token", lambda: None)
+    urls = [] if urls is None else urls
     for name in ("CONTROL_FILE", "DASHBOARD_FILE", "STATUS_FILE", "STATE_FILE"):
         monkeypatch.setattr(scan, name, tmp_path / f"{name.lower()}.json")
     if paused_at_start:
@@ -583,7 +692,8 @@ def loop_harness(cfg, tmp_path, monkeypatch, steps, paused_at_start=False, seen_
     monkeypatch.setattr(scan, "emit", lambda s, c, a: None)
     monkeypatch.setattr(scan, "webhook_url", lambda: "https://hooks.slack.com/x")
     monkeypatch.setattr(scan, "post_to_slack",
-                        lambda msgs, url: posted.extend(msgs) or (["HTTP 500"] if post_fails else []))
+                        lambda msgs, url, channel=None: posted.extend(msgs) or urls.extend([(url, channel)] * len(msgs))
+                        or (["HTTP 500"] if post_fails else []))
     monkeypatch.setattr(scan, "seconds_until_next_run", lambda *a: 900)
     pending = list(steps)
     def fake_sleep(_):
@@ -644,10 +754,100 @@ def test_loop_starts_with_saved_choice(cfg, tmp_path, monkeypatch):
     assert [m.split("**")[1] for m in posted] == ["ETF scanner started", "ETF scanner stopped"]   # no change, no notice
 
 
+def test_loop_restart_request_stops_cleanly(cfg, tmp_path, monkeypatch):
+    for name in ("CONTROL_FILE",):
+        monkeypatch.setattr(scan, name, tmp_path / f"{name.lower()}.json")
+    scan.write_json_atomic(scan.CONTROL_FILE, {"restart": "old"})          # made before this start: ignored
+    ctl = lambda **kw: (lambda: scan.write_json_atomic(scan.CONTROL_FILE, {**scan.read_control(), **kw}))
+    calls, posted, d = loop_harness(cfg, tmp_path, monkeypatch, [lambda: None, ctl(restart="r1"),
+                                                                 ctl(scan_now="never")])
+    kinds = [m.split("**")[1] for m in posted]
+    assert kinds == ["ETF scanner started", "ETF scanner restarting"]     # no "stopped" on a restart
+    assert calls == [False] and d["state"] == "stopped" and d["restart_handled"] == "r1"
+
+
 def test_loop_starts_paused_and_skips_scans(cfg, tmp_path, monkeypatch):
     calls, posted, d = loop_harness(cfg, tmp_path, monkeypatch, [], paused_at_start=True)
     assert calls == [] and "started, but paused" in posted[0]
     assert d["paused"] is True and d["last_result"] == "paused"
+
+
+def test_next_heartbeat_on_the_clock():
+    at = lambda h, m, s=0: dt.datetime(2026, 11, 6, h, m, s, tzinfo=ET)
+    assert scan.next_heartbeat(at(10, 7), 30) == at(10, 30)
+    assert scan.next_heartbeat(at(10, 30), 30) == at(11, 0)          # just posted at :30 -> next is :00
+    assert scan.next_heartbeat(at(23, 45), 30) == dt.datetime(2026, 11, 7, 0, 0, tzinfo=ET)
+    assert scan.next_heartbeat(at(23, 50), 7 * 60) == dt.datetime(2026, 11, 7, 0, 0, tzinfo=ET)
+
+
+def test_heartbeat_messages(cfg):
+    now = dt.datetime(2026, 11, 6, 10, 30, tzinfo=ET)
+    base = {"host": "PC1", "hours": "04:00-20:00 ET", "next_check": "2026-11-06T10:45:20-05:00",
+            "last_result": "scanned", "last_check": "2026-11-06T10:15:30-05:00",
+            "last_scan": {"scanned_at": "2026-11-06T10:15:20-05:00", "tickers_scanned": 30,
+                          "signal_count": 1, "error_count": 3, "source": "webull"}}
+    msg = scan.heartbeat_message(base, now)
+    assert msg == (":green_heart: **ETF scanner alive** on PC1 · Fri Nov 06 10:30 ET · last scan 10:15: "
+                   "30 ETFs, 1 signal(s), 3 error(s), Webull data · next check 10:45")
+    assert "outside scan hours (04:00-20:00 ET)" in scan.heartbeat_message({**base, "last_result": "market_closed"}, now)
+    assert scan.heartbeat_message({**base, "paused": True}, now).startswith(":yellow_heart:")
+    bad = scan.heartbeat_message({**base, "last_result": "failed", "message": "boom"}, now)
+    assert bad.startswith(":broken_heart:") and "last check 10:15 FAILED: boom" in bad
+    assert scan.heartbeat_message({"host": "PC1"}, now) == ":green_heart: **ETF scanner alive** on PC1 · Fri Nov 06 10:30 ET"
+    assert scan.heartbeat_settings(cfg) == {"enabled": True, "every_minutes": 30, "channel_name": "#heartbeat",
+                                            "channel_id": "C0CFQ06498R"}
+    assert scan.heartbeat_settings({}) == {"enabled": True, "every_minutes": 30, "channel_name": "#heartbeat",
+                                           "channel_id": None}
+
+
+def test_loop_posts_heartbeat_to_its_own_webhook(cfg, tmp_path, monkeypatch):
+    # the first heartbeat goes out right after the first check; the next one isn't due in this test
+    monkeypatch.setattr(scan, "next_heartbeat", lambda now, every: dt.datetime(2100, 1, 1, tzinfo=ET))
+    urls = []
+    calls, posted, d = loop_harness(cfg, tmp_path, monkeypatch, [lambda: None],
+                                    hb_url="https://hooks.slack.com/hb", urls=urls)
+    beats = [m for m, u in zip(posted, urls) if u == ("https://hooks.slack.com/hb", "#heartbeat")]
+    assert len(beats) == 1 and "ETF scanner alive" in beats[0] and "last scan" in beats[0]
+    assert all("alive" not in m and u[1] is None for m, u in zip(posted, urls) if u[0] != "https://hooks.slack.com/hb")
+    assert d["heartbeat_webhook"] is True and d["heartbeat_posted"] and d["heartbeat_error"] is None
+    assert d["heartbeat_every"] == 30 and d["heartbeat_channel"] == "#heartbeat"
+    # no heartbeat webhook, or switched off: nothing posted there
+    _, posted, d = loop_harness(cfg, tmp_path, monkeypatch, [])
+    assert not any("alive" in m for m in posted) and d["heartbeat_posted"] is None
+    cfg["heartbeat"]["enabled"] = False
+    _, posted, d = loop_harness(cfg, tmp_path, monkeypatch, [], hb_url="https://hooks.slack.com/hb")
+    assert not any("alive" in m for m in posted) and d["heartbeat_every"] is None
+
+
+def test_heartbeat_route_own_webhook_then_bot_then_main(cfg, tmp_path, monkeypatch):
+    monkeypatch.delenv("SLACK_HEARTBEAT_WEBHOOK_URL", raising=False)
+    monkeypatch.setattr(scan, "HEARTBEAT_WEBHOOK_FILE", tmp_path / "hb.txt")
+    monkeypatch.setattr(scan, "webhook_url", lambda: "https://hooks.slack.com/main")
+    monkeypatch.setattr(scan, "bot_token", lambda: None)
+    assert scan.heartbeat_target(cfg) == ("webhook", "https://hooks.slack.com/main")
+    monkeypatch.setattr(scan, "bot_token", lambda: "xoxb-1")
+    assert scan.heartbeat_target(cfg) == ("bot", "xoxb-1")
+    (tmp_path / "hb.txt").write_text("https://hooks.slack.com/hb\n")
+    assert scan.heartbeat_target(cfg) == ("webhook", "https://hooks.slack.com/hb")
+    sent = []
+    class R:
+        status_code, text = 200, "ok"
+    import requests
+    monkeypatch.setattr(requests, "post", lambda url, json, timeout: sent.append(json) or R())
+    assert scan.post_to_slack(["**hi**"], "u", "#heartbeat") == [] and scan.post_to_slack(["x"], "u") == []
+    assert sent == [{"text": "*hi*", "channel": "#heartbeat"}, {"text": "x"}]
+
+
+def test_dashboard_slack_line():
+    pytest.importorskip("tkinter")
+    import dashboard
+    assert dashboard.slack_text({})[1] == dashboard.RED
+    ok = {"slack_webhook": True, "heartbeat_every": 30, "heartbeat_channel": "#heartbeat"}
+    assert "no webhook for #heartbeat" in dashboard.slack_text(ok)[0]
+    text, color = dashboard.slack_text({**ok, "heartbeat_webhook": True, "heartbeat_posted": "2026-11-06T10:30:00-05:00"})
+    assert text.endswith("heartbeat to #heartbeat every 30 min, last 10:30") and color == ""
+    assert "FAILED: HTTP 404" in dashboard.slack_text({**ok, "heartbeat_webhook": True, "heartbeat_error": "HTTP 404"})[0]
+    assert "heartbeat" not in dashboard.slack_text({"slack_webhook": True})[0]
 
 
 def test_dashboard_helpers(tmp_path, monkeypatch):
@@ -669,6 +869,10 @@ def test_dashboard_helpers(tmp_path, monkeypatch):
     assert dashboard.tf_cell(None) == "no data"
     row = {"alerts": [{"direction": "bear", "level": "SIGNAL", "funds": ["SOXS (3x inverse leveraged)"]}]}
     assert dashboard.row_tag(row) == "bear_signal" and dashboard.look_at(row) == "Bear: SOXS (3x inverse leveraged)"
+    ended = {"ticker": "SOXX", "direction": "bull", "level": "SIGNAL", "lost": ["1h", "2h"],
+             "still": {"4h": "SIGNAL"}, "funds": ["SOXL (3x leveraged)"], "ended_at": "2026-11-05T10:30:00-05:00"}
+    assert dashboard.ended_row(ended) == ("SOXX", "Bullish ▲", "SIGNAL", "ended 10:30",
+                                          "gone on 1h, 2h; still SIGNAL on 4h", "SOXL (3x leveraged)")
 
 
 def test_dashboard_ticker_choice_helpers():
@@ -1480,7 +1684,7 @@ def test_webull_3h_candles_are_built_from_1h(cfg, monkeypatch):
 # ---------------------------------------------------------------- what goes to Slack: old rules long, new rules short
 
 def test_posting_rules_long_old_short_new(cfg, tmp_path, monkeypatch):
-    assert cfg["slack"]["directions"] == ["bull"] and cfg["slack"]["long_requires_4h_lean"] is True
+    assert cfg["slack"]["alert_directions"] == ["bull"] and cfg["slack"]["long_requires_4h_lean"] is True
     assert set(cfg["slack"]["levels"]) == {"SIGNAL", "WATCH"} and cfg["multi_timeframe_short"]["enabled"] is True
     assert cfg["rules"]["bollinger"].get("counts", True) is True          # long side keeps the 4-condition rules
     monkeypatch.setattr(scan, "STATE_FILE", tmp_path / "state.json")
@@ -1509,7 +1713,7 @@ def test_posting_rules_long_old_short_new(cfg, tmp_path, monkeypatch):
     scan.add_4h_checks(s, cfg)                                               # check failed: posted, and says so
     msg = scan.build_notification(s, cfg)["messages"][0]
     assert "4h check unavailable this scan" in msg
-    cfg["slack"]["directions"] = ["bull", "bear"]                            # the old short alerts can come back
+    cfg["slack"]["alert_directions"] = ["bull", "bear"]                      # the old short alerts can come back
     assert scan.build_notification(s, cfg)["count"] == 2
 
 
@@ -1546,3 +1750,546 @@ def test_macd_not_turning_blurbs(cfg):
     assert "⏳ _MACD is still rising on every chart" in scan.mtf_short_message(b, cfg)
     charts["2h"]["conditions"]["macd"] = True                        # turning down on one chart: no warning
     assert "⏳" not in scan.mtf_short_message(b, cfg)
+# ---------------------------------------------------------------- 20 MA moves
+
+mm = scan.ma_moves
+
+
+def candles(rows, start=(2026, 11, 5, 10, 0), minutes=60):
+    """rows = [(high, low, close, bb_mid), ...] -> hourly frame from `start`."""
+    t0 = pd.Timestamp(dt.datetime(*start, tzinfo=ET))
+    idx = pd.DatetimeIndex([t0 + pd.Timedelta(minutes=minutes * i) for i in range(len(rows))])
+    return pd.DataFrame(rows, columns=mm.FRAME_COLUMNS, index=idx)
+
+
+def a_move(direction="bull", entry=100.0, ma=105.0, bar="2026-11-05T10:00:00-05:00"):
+    return {"id": f"SPY:{direction}:1h:{bar}", "ticker": "SPY", "direction": direction, "timeframe": "1h",
+            "signal_bar": bar, "alerted_at": "2026-11-05T10:15:00-05:00", "entry": entry, "ma_at_signal": ma,
+            "distance_pct": abs(ma - entry) / entry * 100, "best_pct": 0.0, "against_pct": 0.0,
+            "bars_watched": 0, "result": "open", "source": "yfinance"}
+
+
+def test_ma_move_bull_hit_progress_and_against():
+    # signal candle: its high 110 is ignored (may be from before the alert), only its close counts
+    f = candles([(110, 94, 100, 105), (102, 98, 101, 105), (104, 99, 103, 105), (106, 103, 105.5, 105),
+                 (108, 104, 107, 105)])
+    out = mm.measure(a_move(), f, max_bars=20)
+    assert out["result"] == "hit" and out["bars_to_hit"] == 3 and out["best_pct"] == 100.0
+    assert out["hit_at"].startswith("2026-11-05T13:00") and out["hit_price"] == 105
+    assert out["against_pct"] == 40.0                     # low 98 = 2 of the 5 points the wrong way
+    part = mm.measure(a_move(), f.iloc[:3], max_bars=20)
+    assert "result" not in part and part["best_pct"] == 80.0 and part["bars_watched"] == 2
+
+
+def test_ma_move_moving_average_bear_and_missed():
+    # the MA comes down to meet price: high 101.5 reaches that candle's MA of 101
+    f = candles([(100, 99, 100, 105), (101.5, 99.5, 101, 101)])
+    assert mm.measure(a_move(), f, 20)["result"] == "hit"
+    # bearish mirror: entry 50 above the MA 45, lows 48 then 46 -> 40%, 80%
+    bear = a_move("bear", entry=50, ma=45)
+    f = candles([(51, 49, 50, 45), (52, 48, 49, 45), (50, 46, 47, 45), (47, 44.5, 45, 45), (47, 44, 45, 45)])
+    out = mm.measure(bear, f, max_bars=2)
+    assert out["result"] == "missed" and out["best_pct"] == 80.0 and out["against_pct"] == 40.0
+    assert "result" not in mm.measure(bear, f.iloc[:3], max_bars=2)   # 2nd candle not finished yet
+
+
+def test_ma_moves_open_update_csv_and_report(tmp_path):
+    store = {"open": [], "closed": []}
+    ind = {"close": 100.0, "bb_mid": 105.0}
+    alert = {"ticker": "SPY", "direction": "bull", "triggers": {"1h": "SIGNAL", "4h": "WATCH", "1d": "SIGNAL"},
+             "new_triggers": ["1h", "4h", "1d"],
+             "timeframes": {"1h": {"indicators": ind, "last_bar": "2026-11-05T10:00:00-05:00"},
+                            "4h": {"indicators": ind, "last_bar": "2026-11-05T09:30:00-05:00"},
+                            "1d": {"indicators": {"close": 100.0, "bb_mid": 99.0}, "last_bar": "2026-11-05T00:00:00-05:00"}}}
+    s = {"alerts": [alert], "scanned_at": "2026-11-05T10:15:00-05:00", "source": "yfinance"}
+    started = mm.open_moves(store, s, {"SIGNAL"})
+    assert [m["timeframe"] for m in started] == ["1h"]    # WATCH skipped; 1d already above its MA
+    assert mm.open_moves(store, s, {"SIGNAL"}) == []       # same signal candle isn't opened twice
+    frames = {("SPY", "1h"): candles([(101, 99, 100, 105), (106, 100, 105, 105)])}
+    closed = mm.update(store, {}, 20, dt.datetime(2026, 11, 5, 11, 15, tzinfo=ET))
+    assert closed == [] and len(store["open"]) == 1        # no candles this scan: left as it is
+    closed = mm.update(store, frames, 20, dt.datetime(2026, 11, 5, 11, 15, tzinfo=ET))
+    assert [m["result"] for m in closed] == ["hit"] and store["open"] == []
+    mm.append_csv(closed)
+    mm.save(store)
+    rows = list(__import__("csv").DictReader(open(mm.LOG_FILE, encoding="utf-8")))
+    assert rows[0]["ticker"] == "SPY" and rows[0]["result"] == "hit" and rows[0]["bars_to_hit"] == "1"
+    store = mm.load()
+    store["closed"].append({**a_move(), "result": "missed", "best_pct": 60.0, "bars_watched": 20})
+    sm = mm.summarize(store["closed"])
+    assert sm["all"] == {"signals": 2, "hits": 1, "hit_rate": 50.0, "avg_best_pct": 80.0,
+                         "median_bars_to_hit": 1, "avg_against_pct": 0.0}
+    text = mm.report(store, ["1h"])
+    assert "1 of 2 signals reached the 20 MA (50%)" in text
+    assert "reached the 20 MA after 1 candle" in text and "missed the 20 MA, best 60% of the way in 20 candles" in text
+
+
+def test_scan_tracks_moves_end_to_end(cfg, tmp_path, monkeypatch):
+    monkeypatch.setattr(scan, "STATE_FILE", tmp_path / "state.json")
+    bar = "2026-11-05T10:00:00-05:00"
+    res = tf_result("SIGNAL", 4)
+    res["last_bar"], res["indicators"] = bar, {**res["indicators"], "close": 100.0, "bb_mid": 105.0}
+    fake = {"timeframes": ["1h"], "scanned_at": "2026-11-05T10:15:00-05:00", "source": "yfinance",
+            "tickers_scanned": 1, "errors": [],
+            "results": [{"ticker": "SPY", "name": "S&P 500", "price": 100.0, "trade_bull": [], "trade_bear": [],
+                         "timeframes": {"1h": res}}],
+            "_frames": {("SPY", "1h"): candles([(101, 99, 100, 105)])}}
+    def fake_run_scan(*_a, **_k):
+        body = json.loads(json.dumps({k: v for k, v in fake.items() if k != "_frames"}))
+        return {**body, "_frames": fake["_frames"]}
+    monkeypatch.setattr(scan, "run_scan", fake_run_scan)
+    args = scan.argparse.Namespace(force=True, no_state=False, tickers=None)
+    out = scan.scan_once(cfg, args)
+    assert "_frames" not in out and out["ma_moves"]["open"] == 1 and len(out["ma_moves"]["started"]) == 1
+    fake["_frames"] = {("SPY", "1h"): candles([(101, 99, 100, 105), (105.2, 100, 104, 105)])}
+    out = scan.scan_once(cfg, args)
+    assert out["ma_moves"]["closed"][0]["result"] == "hit" and out["ma_moves"]["summary"]["hits"] == 1
+    assert mm.LOG_FILE.exists()
+    cfg["ma_moves"] = {"enabled": False}
+    assert "ma_moves" not in scan.scan_once(cfg, args)
+
+
+def test_dashboard_move_texts():
+    pytest.importorskip("tkinter")
+    import dashboard
+    assert dashboard.moves_summary_text({"open": [], "closed": []}).startswith("no finished moves yet")
+    hit = {**a_move(), "result": "hit", "best_pct": 100.0, "bars_to_hit": 3}
+    text = dashboard.moves_summary_text({"open": [a_move()], "closed": [hit]})
+    assert text == "1 of 1 signals reached the 20 MA (100%)  ·  average best 100% of the way  ·  1 being followed now"
+    assert dashboard.move_row(hit) == ("SPY", "Bullish ▲", "1h", "Thu Nov 05 10:15", "100.00", "105.00", "5.00%",
+                                       "reached MA", "100%", "3", "0%")
+
+
+def test_dashboard_restart_waits_for_stop_then_starts_task(tmp_path, monkeypatch):
+    pytest.importorskip("tkinter")
+    import dashboard
+    monkeypatch.setattr(dashboard, "CONTROL_FILE", tmp_path / "control.json")
+    monkeypatch.setattr(dashboard, "DASHBOARD_FILE", tmp_path / "dashboard.json")
+    alive = {"heartbeat": dashboard.now_et().isoformat(), "state": "idle"}
+    dashboard.write_control(paused=False)
+    (tmp_path / "dashboard.json").write_text(json.dumps(alive))
+    task = {"state": "Running", "runs": 0}
+    monkeypatch.setattr(dashboard, "task_state", lambda: task["state"])
+    monkeypatch.setattr(dashboard, "run_task", lambda: (task.update(runs=task["runs"] + 1) or True, "SUCCESS"))
+
+    class Btn:
+        def state(self, s): self.s = s
+    class Stub:
+        restart = dashboard.Dashboard.restart
+        _restart_wait = dashboard.Dashboard._restart_wait
+        def __init__(self):
+            self.data, self.btn_restart, self.later, self.said = alive, Btn(), [], []
+        def say(self, text, *a): self.said.append(text)
+        def after(self, ms, fn): self.later.append(fn)
+        def refresh_once(self): pass
+        def start(self): raise AssertionError("not used while alive")
+    d = Stub()
+    d.restart()
+    assert dashboard.read_json(dashboard.CONTROL_FILE)["restart"] and d.restarting
+    d.later.pop(0)()                                   # scanner hasn't stopped yet -> keep waiting
+    assert task["runs"] == 0 and d.later
+    (tmp_path / "dashboard.json").write_text(json.dumps({**alive, "state": "stopped"}))
+    task["state"] = "Ready"
+    d.later.pop(0)()
+    assert task["runs"] == 1 and d.restarting == 0.0 and "Starting the scanner again" in d.said[-1]
+
+
+# ---------------------------------------------------------------- chart images
+
+def indicator_frame(cfg, n=120):
+    rng = np.random.default_rng(7)
+    close = 100 + np.cumsum(rng.normal(0, 1, n))
+    idx = pd.date_range("2026-10-01 09:30", periods=n, freq="h", tz=ET)
+    bars = pd.DataFrame({"open": close + rng.normal(0, .3, n), "high": close + 1, "low": close - 1,
+                         "close": close, "volume": rng.integers(1000, 5000, n).astype(float)}, index=idx)
+    return scan.compute_indicators(bars, cfg["indicators"])
+
+
+def test_snapshot_renders_png_and_cleans_up(cfg, tmp_path):
+    pytest.importorskip("matplotlib")
+    import os
+    import snapshot
+    p = snapshot.render(indicator_frame(cfg), "SPY", "1h", cfg, direction="bear", level="SIGNAL",
+                        name="S&P 500", funds="SPXU (3x)", source="Webull")
+    assert p.parent == snapshot.CHART_DIR and p.read_bytes()[:8] == b"\x89PNG\r\n\x1a\n" and p.stat().st_size > 20000
+    os.utime(p, (0, 0))                                            # pretend it's old
+    assert snapshot.cleanup() == 1 and not p.exists()
+
+
+def test_chart_target_is_first_new_alert_timeframe(cfg, tmp_path, monkeypatch):
+    cfg["slack"].update(alert_timeframes=["1h", "2h", "4h", "1d"], alert_directions=["bull", "bear"])
+    monkeypatch.setattr(scan, "STATE_FILE", tmp_path / "state.json")
+    run_state(cfg, {"1h": QUIET, "2h": QUIET, "4h": SIG, "1d": QUIET}, 0)
+    s = run_state(cfg, {"1h": WATCH, "2h": SIG, "4h": SIG, "1d": SIG}, 15)
+    note = scan.build_notification(s, cfg)
+    assert note["charts"] == [{"ticker": "SOXX", "timeframe": "2h", "direction": "bull", "level": "SIGNAL",
+                               "name": "Semiconductors", "funds": "SOXL (3x)"}]
+    combined = scan.combine_notify(cfg, ["status"], note)
+    assert combined["charts"] == [None] + note["charts"] and len(combined["charts"]) == len(combined["messages"])
+
+
+def test_attach_charts_only_with_bot_token(cfg, tmp_path, monkeypatch):
+    pytest.importorskip("matplotlib")
+    target = {"ticker": "SPY", "timeframe": "1h", "direction": "bull", "level": "SIGNAL", "name": "S&P", "funds": ""}
+    s = {"source": "webull", "notify": {"messages": ["status", "alert"], "charts": [None, target]}}
+    frames = {("SPY", "1h"): indicator_frame(cfg)}
+    scan.attach_charts(s, cfg, frames)
+    assert "images" not in s["notify"]                              # no token: text only, nothing drawn
+    monkeypatch.setattr(scan, "bot_token", lambda: "xoxb-1")
+    scan.attach_charts(s, cfg, frames)
+    img = s["notify"]["images"]
+    assert img[0] is None and img[1].endswith(".png") and Path(img[1]).exists()
+    s["notify"].pop("images")
+    scan.attach_charts(s, cfg, {})                                  # frame missing -> None, no crash
+    assert s["notify"]["images"] == [None, None]
+
+
+def test_deliver_uploads_charts_and_falls_back_to_text(cfg, tmp_path, monkeypatch):
+    img = tmp_path / "c.png"
+    img.write_bytes(b"png")
+    hooks, uploads = [], []
+    monkeypatch.setattr(scan, "webhook_url", lambda: "https://hooks.slack.com/main")
+    monkeypatch.setattr(scan, "post_to_slack", lambda msgs, url, channel=None: hooks.extend(msgs) or [])
+    monkeypatch.setattr(scan, "bot_token", lambda: "xoxb-1")
+    def upload(token, channel, path, comment, title=""):
+        if "boom" in comment:
+            raise RuntimeError("files.completeUploadExternal: not_in_channel")
+        uploads.append((channel, Path(path).name, comment))
+    monkeypatch.setattr(scan, "upload_image", upload)
+    s = {"notify": {"channel_id": "C1", "messages": ["status", "**SPY alert**", "boom alert"],
+                    "images": [None, str(img), str(img)]}}
+    scan.deliver(s, type("A", (), {"post_slack": True})())
+    assert uploads == [("C1", "c.png", "*SPY alert*")]              # alert text becomes the image's message
+    assert hooks == ["status", "boom alert"] and s["posted"] == 3  # status as text; failed upload -> text
+
+
+def test_upload_image_uses_slack_external_upload(tmp_path, monkeypatch):
+    img = tmp_path / "SPY_1h.png"
+    img.write_bytes(b"\x89PNG data")
+    calls = []
+    class R:
+        def __init__(self, body, code=200): self.body, self.status_code = body, code
+        def json(self): return self.body
+    def post(url, headers=None, timeout=None, data=None, json=None, files=None):
+        calls.append((url.rsplit("/", 1)[-1], data, json, files and list(files)))
+        if url.endswith("getUploadURLExternal"):
+            return R({"ok": True, "upload_url": "https://files.slack.com/up/1", "file_id": "F1"})
+        return R({"ok": True})
+    import requests
+    monkeypatch.setattr(requests, "post", post)
+    scan.upload_image("xoxb-1", "C1", img, "*hi*", "SPY 1h")
+    assert calls[0] == ("files.getUploadURLExternal", {"filename": "SPY_1h.png", "length": 9}, None, None)
+    assert calls[1][0] == "1" and calls[1][3] == ["file"]
+    assert calls[2] == ("files.completeUploadExternal", None, {"files": [{"id": "F1", "title": "SPY 1h"}],
+                        "channel_id": "C1", "initial_comment": "*hi*"}, None)
+    monkeypatch.setattr(requests, "post", lambda *a, **k: R({"ok": False, "error": "missing_scope"}))
+    with pytest.raises(RuntimeError, match="missing_scope"):
+        scan.upload_image("xoxb-1", "C1", img, "x")
+    assert scan.bot_post("xoxb-1", "C2", "hi") == ["RuntimeError: chat.postMessage: missing_scope"]
+
+
+def test_loop_heartbeat_via_bot(cfg, tmp_path, monkeypatch):
+    sent = []
+    monkeypatch.setattr(scan, "next_heartbeat", lambda now, every: dt.datetime(2100, 1, 1, tzinfo=ET))
+    loop_harness(cfg, tmp_path, monkeypatch, [lambda: None])        # sets heartbeat_target; override after
+    monkeypatch.setattr(scan, "heartbeat_target", lambda c: ("bot", "xoxb-1"))
+    monkeypatch.setattr(scan, "bot_post", lambda tok, ch, text: sent.append((tok, ch, text)) or [])
+    pending = [lambda: None]
+    monkeypatch.setattr(scan.time, "sleep", lambda _: pending.pop(0)() if pending else (_ for _ in ()).throw(KeyboardInterrupt))
+    args = type("A", (), {"interval": None, "post_slack": True, "force": False})()
+    assert scan.run_loop(cfg, args) == 0
+    assert len(sent) == 1 and sent[0][:2] == ("xoxb-1", "C0CFQ06498R") and "ETF scanner alive" in sent[0][2]
+
+
+def test_dashboard_slack_line_charts():
+    pytest.importorskip("tkinter")
+    import dashboard
+    assert "chart images on" in dashboard.slack_text({"slack_webhook": True, "charts": True, "slack_bot": True})[0]
+    assert "no chart images" in dashboard.slack_text({"slack_webhook": True, "charts": True})[0]
+
+
+# ---------------------------------------------------------------- morning outlook
+
+mo = scan.market_outlook
+O = mo.settings({})
+
+
+def rows(*last, cols=("high", "low", "close", "rsi7", "rsi14", "stoch_k", "stoch_d", "macd", "macd_signal",
+                      "macd_hist", "bb_upper", "bb_mid", "bb_lower")):
+    """Frame from dicts (oldest first); missing columns default to neutral values."""
+    base = {"high": 101, "low": 99, "close": 100, "rsi7": 50, "rsi14": 50, "stoch_k": 50, "stoch_d": 50,
+            "macd": 0, "macd_signal": 0, "macd_hist": 0, "bb_upper": 110, "bb_mid": 100, "bb_lower": 90}
+    return pd.DataFrame([{**base, **r} for r in last], columns=cols)
+
+
+def test_monthly_top_and_bottom_setups():
+    top = rows({"macd_hist": 3}, {"macd_hist": 2},
+               {"macd_hist": 1, "rsi7": 78, "rsi14": 72, "stoch_k": 92, "stoch_d": 88, "high": 111})
+    m = mo.monthly_setup(top, [7, 14], O, "top")
+    assert m["met"] == 4 and m["setup"] and m["macd_note"] == "fading 2+ months" and m["bb_note"] == "at/above upper band"
+    assert mo.monthly_setup(top, [7, 14], O, "bottom")["met"] == 0
+    bot = rows({"macd_hist": -3, "stoch_k": 10, "stoch_d": 15}, {"macd_hist": -2, "stoch_k": 12, "stoch_d": 14},
+               {"macd_hist": -1, "rsi7": 22, "rsi14": 28, "stoch_k": 18, "stoch_d": 14, "low": 89})
+    b = mo.monthly_setup(bot, [7, 14], O, "bottom")
+    assert b["conditions"] == {"rsi": True, "stochrsi": True, "macd": True, "bollinger": True}
+    assert b["stoch_note"] == "oversold" and b["bb_note"] == "at/below lower band"
+    cross = rows({}, {"stoch_k": 15, "stoch_d": 25}, {"stoch_k": 28, "stoch_d": 24})
+    assert mo.monthly_setup(cross, [7, 14], O, "bottom")["stoch_note"] == "K crossing up"
+    lead = rows({}, {}, {"rsi7": 75, "rsi14": 65})                 # RSI 7 past 70, RSI 14 leaning (>= 60)
+    assert mo.monthly_setup(lead, [7, 14], O, "top")["conditions"]["rsi"]
+    weak = rows({}, {}, {"rsi7": 75, "rsi14": 55})                 # RSI 14 not leaning: no
+    assert not mo.monthly_setup(weak, [7, 14], O, "top")["conditions"]["rsi"]
+    strict = {**O, "rsi_require": "all"}
+    assert not mo.monthly_setup(lead, [7, 14], strict, "top")["conditions"]["rsi"]
+    squeeze = rows({"bb_upper": 120, "bb_lower": 80}, {}, {"close": 108, "high": 109})
+    assert mo.monthly_setup(squeeze, [7, 14], O, "top")["bb_note"] == "bands narrowing near the top"
+
+
+def test_weekly_confirmation_and_divergence():
+    w = [{"high": 125, "rsi14": 90} if i == 15 else {"high": 100 + i, "rsi14": 60 + i} for i in range(22)] + [
+        {"high": 130, "rsi14": 85}, {"high": 131, "rsi14": 84},
+        {"stoch_k": 90, "stoch_d": 85, "high": 129, "rsi14": 70},
+        {"stoch_k": 70, "stoch_d": 82, "macd": -1, "macd_signal": 0, "macd_hist": -1, "close": 95, "high": 132,
+         "rsi14": 64}]
+    c = mo.weekly_confirm(rows(*w), "top", O)
+    assert c["signals"] == {"macd": True, "stochrsi": True, "ma20": True, "divergence": True} and c["confirmed"]
+    up = mo.weekly_confirm(rows(*w), "bottom", O)["signals"]
+    assert not (up["macd"] or up["stochrsi"] or up["ma20"])
+
+
+def ix(ticker, top=0, wtop=0, bottom=0, wbot=0, above=True):
+    mk = lambda met: {"met": met, "setup": met >= 3}
+    wk = lambda n: {"count": n, "confirmed": n >= 1, "signals": {}}
+    return {"ticker": ticker, "top": mk(top), "bottom": mk(bottom), "w_top": wk(wtop), "w_bottom": wk(wbot),
+            "trend": {"ok": True, "above": above, "was_above": True, "pct": 1.0}}
+
+
+def test_vix_stress():
+    assert mo.vix_state(18, 20, 17)["stress"] is False
+    assert mo.vix_state(21, 20, 19)["inverted"] and mo.vix_state(21, 20, 19)["stress"]          # above VIX3M
+    j = mo.vix_state(20.5, 22, 17)                                                               # 20%+ over 20d avg
+    assert j["jump"] and j["stress"] and not j["inverted"]
+    assert mo.vix_state(26, 28, 25)["high"] and mo.vix_state(26, 28, 25)["stress"]               # >= 25
+    assert mo.vix_state(None, 20) == {"ok": False}
+
+
+def test_assess_scores_four_warning_signs():
+    calm, stress = {"ok": True, "stress": False}, {"ok": True, "stress": True}
+    steady, tight = {"ok": True, "tightening": False}, {"ok": True, "tightening": True}
+    four = lambda **kw: [ix("SPY", **kw), ix("QQQ", **kw), ix("IWM", **kw), ix("DIA", **kw)]
+    v = mo.assess(four(top=4), calm, steady)
+    assert v["risk"] == "LOW" and v["score"] == 0 and v["overbought"] == ["SPY", "QQQ", "IWM", "DIA"]  # info only
+    assert mo.assess(four(), stress, steady)["risk"] == "LOW"                                    # 1 sign
+    v = mo.assess(four(), stress, tight)
+    assert v["risk"] == "ELEVATED" and v["signs"] == {"trend": False, "vix": True, "credit": True, "weekly": False}
+    roll = [ix("SPY", wtop=1), ix("QQQ", wtop=1, above=False), ix("IWM", wtop=1, above=False), ix("DIA", wtop=1)]
+    v = mo.assess(roll, stress, steady)
+    assert v["risk"] == "HIGH" and v["score"] == 3 and v["trend_broke"] == ["QQQ", "IWM"]
+    assert mo.assess(roll, stress, tight)["score"] == 4
+    assert not mo.assess(roll[:3] + [ix("DIA")], calm, steady)["signs"]["weekly"]               # needs all 4
+    assert mo.assess(roll, calm, steady, trend_min=3)["signs"]["trend"] is False
+    assert mo.assess([ix("SPY", bottom=3), ix("QQQ")], calm, steady)["bottom"] == "WATCH"
+    assert mo.assess([ix("SPY", bottom=3, wbot=1), ix("QQQ", bottom=4)], calm, steady)["bottom"] == "STRONG"
+
+
+def test_outlook_due_weekdays_once_in_the_morning():
+    t = lambda d, h, m=0: dt.datetime(2026, 11, d, h, m, tzinfo=ET)       # Nov 9 2026 = Monday
+    assert not mo.due(t(9, 7, 59), None) and mo.due(t(9, 8, 0), None) and mo.due(t(9, 15, 59), None)
+    assert not mo.due(t(9, 16, 0), None) and not mo.due(t(9, 9), "2026-11-09") and mo.due(t(10, 9), "2026-11-09")
+    assert not mo.due(t(7, 9), None) and not mo.due(t(8, 9), None)       # Sat, Sun
+
+
+def ohlcv(n, freq, start, drift=0.5, seed=1):
+    rng = np.random.default_rng(seed)
+    c = 100 + np.cumsum(rng.normal(drift, 2, n))
+    idx = pd.date_range(start, periods=n, freq=freq, tz=ET)
+    return pd.DataFrame({"open": c, "high": c + 2, "low": c - 2, "close": c, "volume": 1e6}, index=idx)
+
+
+def fake_fetch(t, interval, period):
+    if t.startswith("^"):
+        return ohlcv(20, "D", "2026-10-01", 0, 3).assign(close=25.0 if t == "^VIX" else 22.0)
+    n, freq = {"1mo": (200, "MS"), "1wk": (300, "W-MON"), "1d": (20, "D")}[interval]
+    return ohlcv(n, freq, "2005-01-01" if interval == "1mo" else "2020-12-07", seed=sum(map(ord, t)))
+
+
+def test_outlook_build_and_post(cfg, monkeypatch):
+    now = dt.datetime(2026, 11, 9, 8, 0, tzinfo=ET)
+    out = mo.build(cfg, fake_fetch, now)
+    assert [x["ticker"] for x in out["indexes"]] == ["SPY", "QQQ", "IWM", "DIA"] and out["vix"]["inverted"]
+    assert out["text"].startswith(mo.RISK_ICON[out["verdict"]["risk"]] + " **Morning market outlook** · Mon Nov 09")
+    assert out["vix"]["stress"] and "VIX stress (inverted vs VIX3M, at 25.0)" in out["text"]
+    assert "Context: VIX 25.0 · VIX3M 22.0 · 20-day avg 25.0" in out["text"] and "not financial advice" in out["text"]
+    monkeypatch.setattr(scan, "fetch_yfinance", lambda t, i, p, pp: fake_fetch(t, i, p))
+    sent = []
+    monkeypatch.setattr(scan, "webhook_url", lambda: "https://hooks.slack.com/main")
+    monkeypatch.setattr(scan, "post_to_slack", lambda msgs, url, channel=None: sent.extend(msgs) or [])
+    r = scan.run_outlook(cfg, post=True, now=now)                    # no bot token -> text via webhook
+    assert r["posted"] and sent == [r["text"]]
+    assert scan.run_outlook(cfg, post=False, now=now)["posted"] is False and len(sent) == 1
+
+
+def test_outlook_message_signs_odds_and_funds():
+    inds = [ix("SPY", wtop=1), ix("QQQ", wtop=1, above=False), ix("IWM", wtop=1, above=False), ix("DIA")]
+    for x in inds:
+        x["top"].update(conditions={"rsi": False, "stochrsi": False, "macd": False, "bollinger": False},
+                        rsi=[50, 55], stoch=(30, 40), macd_note="", stoch_note="", bb_note="")
+        x["bottom"].update(x["top"])
+        x["w_top"]["signals"] = {"macd": True, "stochrsi": False, "ma20": True, "divergence": False}
+        x["w_bottom"]["signals"] = {}
+    vix = mo.vix_state(26, 24, 19)
+    credit = {"ok": True, "tightening": True, "easing": False, "change_4w": -2.5}
+    v = mo.assess(inds, vix, credit)
+    funds = {"QQQ": {"bear": ["SQQQ (3x)"]}, "IWM": {"bear": ["TZA (3x)"]}}
+    text = mo.message(dt.date(2026, 11, 9), inds, v, vix, credit, funds, [7, 14])
+    assert text.startswith(":red_circle: **Morning market outlook** · Mon Nov 09 · pullback risk: **HIGH** "
+                           "(3/4 warning signs)  ·  **potential substantial pullback**")
+    assert ":white_check_mark: trend: 2/4 below 10-month MA (QQQ, IWM)" in text
+    assert ":white_check_mark: VIX stress (inverted vs VIX3M, jumped vs 20-day avg, at 26.0)" in text
+    assert ":white_small_square: weekly bearish on all (3/4)" in text
+    assert "on 28-32% of HIGH days (all days: 15%)" in text and "monthly overbought" not in text
+    assert "Inverse leveraged to look at: **SQQQ (3x), TZA (3x)**" in text
+    assert "weekly: MACD turning down, close below 20-wk MA" in text
+
+
+def test_loop_posts_outlook_once(cfg, tmp_path, monkeypatch):
+    monkeypatch.setattr(scan, "OUTLOOK_FILE", tmp_path / "outlook.json")
+    monkeypatch.setattr(scan.market_outlook, "due", lambda now, last, at="08:00", until="16:00": last is None)
+    runs = []
+    monkeypatch.setattr(scan, "run_outlook", lambda c, post, now=None: runs.append(post) or
+                        {"posted": True, "text": "**Morning outlook**", "verdict": {"risk": "ELEVATED", "bottom": None}})
+    _, _, d = loop_harness(cfg, tmp_path, monkeypatch, [lambda: None, lambda: None])
+    assert runs == [True] and d["outlook"]["risk"] == "ELEVATED"
+    assert json.loads((tmp_path / "outlook.json").read_text())["last_posted"]
+
+
+def test_rsi_extreme_modes(cfg):
+    rule = {"oversold": 30, "overbought": 70, "lean_oversold": 40, "lean_overbought": 60}
+    f = lambda r7, r14, bull=True, mode="lead": bool(scan.rsi_extreme({7: r7, 14: r14}, bull, {**rule, "require": mode}))
+    assert f(25, 35) and f(25, 39) and not f(25, 41) and not f(31, 25)       # RSI 7 leads, 14 leans
+    assert f(78, 62, bull=False) and not f(78, 58, bull=False)
+    assert not f(25, 35, mode="all") and f(25, 28, mode="all")
+    assert f(31, 25, mode="any") and not f(31, 31, mode="any")
+    s = scan.rsi_extreme({7: pd.Series([20, 35, 25]), 14: pd.Series([38, 45, 39])}, True, {**rule, "require": "lead"})
+    assert s.tolist() == [True, False, True]
+    assert cfg["rules"]["rsi"]["require"] == "all"          # what the long / quick-short back-tests used
+
+
+# ---------------------------------------------------------------- settings + daily long method
+
+def test_settings_override_config_each_scan(cfg, tmp_path):
+    assert scan.apply_settings(cfg)["slack"]["alert_timeframes"] == ["1h", "2h", "4h", "1d"]   # no settings file
+    scan.SETTINGS_FILE.write_text(json.dumps({"slack.alert_timeframes": ["1h"], "rules.rsi.require": "all",
+                                              "daily_method.enabled": False, "bogus.key": 1,
+                                              "slack.charts": "yes"}))                 # wrong type: ignored
+    c = scan.apply_settings(cfg)
+    assert c["slack"]["alert_timeframes"] == ["1h"] and c["rules"]["rsi"]["require"] == "all"
+    assert c["daily_method"]["enabled"] is False and c["slack"]["charts"] is True and "bogus" not in c
+    assert cfg["slack"]["alert_timeframes"] == ["1h", "2h", "4h", "1d"]                  # original untouched
+
+
+def test_alert_filter_timeframes_and_directions(cfg, tmp_path, monkeypatch):
+    monkeypatch.setattr(scan, "STATE_FILE", tmp_path / "state.json")
+    cfg["slack"]["alert_timeframes"] = ["4h", "1d"]                        # e.g. ticked in Settings
+    s = run_state(cfg, {"1h": SIG, "2h": QUIET, "4h": QUIET, "1d": QUIET}, 0)
+    assert scan.build_notification(s, cfg) is None                         # 1h only: not posted
+    s = run_state(cfg, {"1h": SIG, "2h": QUIET, "4h": SIG, "1d": QUIET}, 15)
+    note = scan.build_notification(s, cfg)
+    assert note["count"] == 1 and note["charts"][0]["timeframe"] == "4h"
+    cfg["slack"]["alert_directions"] = ["bear"]
+    assert scan.build_notification(run_state(cfg, {"1h": SIG, "4h": SIG}, 20), cfg) is None
+
+
+def test_dashboard_settings_saves_only_changes(tmp_path, monkeypatch):
+    pytest.importorskip("tkinter")
+    import dashboard
+    monkeypatch.setattr(dashboard, "SETTINGS_FILE", tmp_path / "settings.json")
+    base = dashboard.config_defaults()
+    assert base["slack.alert_timeframes"] == ["1h", "2h", "4h", "1d"] and base["daily_method.enabled"] is True
+    dashboard.save_settings({**base, "slack.alert_directions": ["bull", "bear"], "heartbeat.enabled": False})
+    assert json.loads((tmp_path / "settings.json").read_text()) == {"slack.alert_directions": ["bull", "bear"],
+                                                                    "heartbeat.enabled": False}
+    assert dashboard.current_settings()["heartbeat.enabled"] is False
+
+
+def method_frames(upto: dt.datetime):
+    """Daily / 4h / 1h candles for 'SPY' up to `upto` (only rows that have started by then)."""
+    days = pd.bdate_range("2026-09-01", "2026-11-13", tz=ET)
+    n = len(days)
+    d = pd.DataFrame({"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.0, "volume": 1e6,
+                      "macd_hist": -0.5, "rsi7": 40.0, "rsi14": 42.0, "stoch_k": 50.0, "stoch_d": 50.0}, index=days)
+    x = days.get_loc(pd.Timestamp("2026-11-03", tz=ET))       # setup day (Tue)
+    # after the entry on Wed Nov 4: Nov 4 not crossed yet, Nov 5 crossed, Nov 6 overbought, Nov 9 K < D, Nov 10 MACD back
+    d.loc[days[x + 1], ["macd_hist", "close", "high"]] = [-0.1, 101.0, 102.0]
+    d.loc[days[x + 2], ["macd_hist", "close", "high"]] = [0.3, 104.0, 105.0]
+    d.loc[days[x + 3], ["macd_hist", "rsi7", "stoch_k", "stoch_d", "close", "high"]] = [0.5, 75, 90, 85, 107.0, 108.0]
+    d.loc[days[x + 4], ["macd_hist", "stoch_k", "stoch_d", "close", "high"]] = [0.4, 70, 80, 106.0, 107.0]
+    d.loc[days[x + 5], ["macd_hist", "close", "high"]] = [-0.2, 103.0, 104.0]
+    h4 = pd.DataFrame(index=pd.DatetimeIndex([t + pd.Timedelta(hours=h, minutes=30) for t in days for h in (9, 13)]),
+                      data={"close": 100.0, "stoch_k": 40.0, "stoch_d": 50.0, "rsi7": 45.0, "rsi14": 50.0})
+    h4.loc[pd.Timestamp("2026-11-04 13:30", tz=ET), ["stoch_k", "stoch_d", "close"]] = [55, 50, 100.5]   # K crosses up
+    h1 = pd.DataFrame(index=pd.DatetimeIndex([t + pd.Timedelta(hours=h, minutes=30) for t in days for h in range(9, 16)]),
+                      data={"close": 100.0, "rsi7": 45.0, "rsi14": 50.0})
+    h1.loc[h1.index >= pd.Timestamp("2026-11-04 12:30", tz=ET), ["rsi7", "rsi14"]] = [55, 50]
+    cut = lambda f: f[f.index <= upto]
+    return {("SPY", "1d"): cut(d), ("SPY", "4h"): cut(h4), ("SPY", "1h"): cut(h1)}, d
+
+
+def test_daily_method_setup_confirm_take_profit_exit(cfg, monkeypatch):
+    dm = scan.daily_method
+    def bias(d, c):
+        out = pd.DataFrame(index=d.index)
+        out["long_full"] = d.index == pd.Timestamp("2026-11-03", tz=ET)
+        return out
+    monkeypatch.setattr(dm, "daily_bias", bias)
+    cfg["data"]["include_prepost"] = False                  # regular-hours candles in this test (4h ends 16:00)
+    store, meta = dm.load(), {"SPY": {"name": "S&P 500", "funds": "SPXL (3x)"}}
+    at = lambda day, h, m=0: dt.datetime(2026, 11, day, h, m, tzinfo=ET)
+    step = lambda day, h, m=0: dm.update(store, method_frames(at(day, h, m))[0], meta, cfg, at(day, h, m))
+
+    assert step(3, 15) == []                                  # daily candle not finished yet
+    n = step(3, 16, 15)
+    assert [x["kind"] for x in n] == ["setup"] and "**Daily long setup: SPY** (S&P 500) · $100.00" in n[0]["text"]
+    assert n[0]["chart"]["timeframe"] == "1d" and store["active"]["SPY"]["phase"] == "setup"
+    assert step(3, 17) == []                                  # posted once
+    assert step(4, 13, 0) == []                               # the 13:30 4h candle hasn't finished
+    n = step(4, 16, 5)
+    assert [x["kind"] for x in n] == ["confirm"] and "Entry confirmed: SPY long" in n[0]["text"]
+    assert "$100.50 (4h close Wed Nov 04 16:00 ET)" in n[0]["text"] and store["active"]["SPY"]["phase"] == "in_trade"
+    assert step(5, 16, 5) == [] and step(6, 16, 5) == []      # crossed up, then overbought
+    n = step(9, 16, 5)
+    assert [x["kind"] for x in n] == ["take_profit"] and "+5.5% since entry" in n[0]["text"]
+    n = step(10, 16, 5)
+    assert [x["kind"] for x in n] == ["exit"] and "Exit SPY long: daily MACD crossed back down" in n[0]["text"]
+    assert "**+2.5%** since entry $100.50" in n[0]["text"] and "SPY" not in store["active"]
+    assert store["history"][-1]["result"] == "macd" and store["history"][-1]["ret"] == 2.49
+
+
+def test_daily_method_expires_and_fails(cfg, monkeypatch):
+    dm = scan.daily_method
+    monkeypatch.setattr(dm, "daily_bias", lambda d, c: pd.DataFrame(
+        {"long_full": d.index == pd.Timestamp("2026-11-03", tz=ET)}, index=d.index))
+    store, at = dm.load(), (lambda day, h: dt.datetime(2026, 11, day, h, 5, tzinfo=ET))
+    frames = lambda day, h: {k: v for k, v in method_frames(at(day, h))[0].items() if k[1] != "4h"}   # no 4h data
+    dm.update(store, frames(3, 16), {}, cfg, at(3, 16))
+    for day in (4, 5):
+        assert dm.update(store, frames(day, 16), {}, cfg, at(day, 16)) == [] and "SPY" in store["active"]
+    dm.update(store, frames(6, 16), {}, cfg, at(6, 16))
+    assert "SPY" not in store["active"] and store["history"][-1]["result"].startswith("expired")
+    # failed: entered, MACD never crosses up within fail_days
+    store = {"active": {"SPY": {"phase": "in_trade", "entry_px": 100.0, "entry_day": "2026-11-04",
+                                "entry_time": "2026-11-04T16:00:00-05:00", "tp_posted": False}}, "history": []}
+    _, d = method_frames(at(13, 16))
+    d.loc[d.index >= pd.Timestamp("2026-11-04", tz=ET), "macd_hist"] = -0.3
+    n = dm.update(store, {("SPY", "1d"): d}, {}, cfg, at(13, 16))
+    assert [x["kind"] for x in n] == ["exit"] and "setup failed" in n[0]["text"]
+
+
+def test_scan_posts_method_notes(cfg, monkeypatch):
+    note = {"ticker": "SPY", "kind": "setup", "text": "setup!", "chart": {"timeframe": "1d", "level": "DAILY LONG SETUP"}}
+    out = scan.merge_method_notes(None, [note], cfg, {"SPY": {"name": "S&P 500", "funds": "SPXL (3x)"}})
+    assert out["messages"] == ["setup!"] and out["method_count"] == 1
+    assert out["charts"][0] == {"ticker": "SPY", "timeframe": "1d", "direction": "bull", "level": "DAILY LONG SETUP",
+                                "name": "S&P 500", "funds": "SPXL (3x)"}
+    sig = {"channel_id": "C", "messages": ["alert"], "charts": [None]}
+    assert scan.merge_method_notes(sig, [note], cfg, {})["messages"] == ["alert", "setup!"]
