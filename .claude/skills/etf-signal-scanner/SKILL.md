@@ -104,7 +104,9 @@ thresholds, lengths, timeframes, the loop interval and the ticker universe
    `slack.alert_timeframes` / `alert_directions` limit which signal alerts are in
    `notify` (default all four timeframes, bullish only); longs also need the 4h chart
    to lean the same way (`slack.long_requires_4h_lean`, the alert shows the 4h line).
-   Shorts come from `mtf_alerts` (the quick-short alert, VIX <= 16) instead.
+   Shorts come from `mtf_alerts` (the quick-short alert, VIX <= 16) and from `setups`
+   (the backtested 4h bearish setup: a trade plan with entry, stop, target, size and
+   `plan.weak` / `plan.holding_long` warnings; list new ones first) instead.
    Dashboard settings in `state/settings.json` override config.yaml at every scan.
    `notify.charts` (and `notify.images` when the scanner posts directly with a bot
    token) describe the chart for each alert; via the connector, post the text messages only.
@@ -171,6 +173,12 @@ which waits for each bar to close and rescans every `interval_minutes`.
 When the user asks to change thresholds, timeframe, interval, tickers or rules,
 edit `config.yaml` (it is commented) rather than the script. Useful knobs:
 
+- `setups.bear_4h` / `risk`: the backtested 4h bearish setup (stop, target, hold,
+  weak ETFs) and trade-plan sizing (risk per trade, max position, account value).
+- `webull_account.enabled` / `sync_minutes`: read-only sync of Webull holdings into
+  the positions and of the account value into trade-plan sizing. To check it:
+  `scan.py --webull-positions --no-state --show-fields`.
+
 - `data.timeframes`: charts to evaluate (default `[1h, 2h, 4h, 1d]`; 2h/3h/4h are
   built from 1h bars). `data.closed_bars_only` (default false) controls whether
   the still-forming bar counts.
@@ -205,6 +213,12 @@ edit `config.yaml` (it is commented) rather than the script. Useful knobs:
   Alert feed (every Slack post, from `state/alert_feed.jsonl`), Back-test scorecard and
   Health. A yellow bar says when the running scanner is older than the files on disk;
   its Restart button reloads it (the scanner only loads code and config.yaml at start).
+- **Web dashboard:** `scripts/web_dashboard.py` (shortcut "ETF Scanner (web)") serves
+  `web/index.html` on 127.0.0.1:8765: KPI row, big chart (account value or 1h closes,
+  from `rows[].spark` in dashboard.json), 4h setup cards with trade plans, watchlist,
+  positions and the Alert feed, plus everything the desktop window has (Start / Restart, ETFs to
+  scan, Settings, add/remove positions, Check before buying, scorecard, 20 MA moves, Health).
+  Shared logic lives in `scripts/dashboard_core.py` (no tkinter).
 - **Splits:** a close-to-open gap within 5% of a whole split ratio rescales the earlier
   candles (`scan.adjust_splits`); any other jump over `data.max_bar_change` skips that
   timeframe with an error.

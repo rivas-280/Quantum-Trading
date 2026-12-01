@@ -258,7 +258,7 @@ def rsi_extreme(vals: dict, bull: bool, rule: dict):
 
 def evaluate_direction(df: pd.DataFrame, direction: str, cfg: dict) -> dict:
     rules = cfg["rules"]
-    window = max(1, int(rules.get("window_bars", 3)))
+    window = max(1, int(rules.get("window_bars", 1)))
     rsi_lengths = [int(x) for x in cfg["indicators"]["rsi"]["lengths"]]
     bull = direction == "bull"
     conditions: dict[str, bool] = {}
@@ -542,10 +542,62 @@ def build_targets(cfg: dict, only: set[str] | None) -> list[dict]:
 # Scan
 # =========================================================================
 
+def _easter(year: int) -> dt.date:
+    """Gregorian Easter Sunday (anonymous Gregorian algorithm)."""
+    a, b, c = year % 19, year // 100, year % 100
+    d, e = divmod(b, 4)
+    g = (8 * b + 13) // 25
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l = (32 + 2 * e + 2 * i - h - k) % 7  # noqa: E741
+    m = (a + 11 * h + 19 * l) // 433
+    month, day = divmod(h + l - 7 * m + 114, 31)
+    return dt.date(year, month, day + 1)
+
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> dt.date:
+    """n-th `weekday` (Mon=0) of the month; n=-1 for the last one."""
+    if n > 0:
+        first = dt.date(year, month, 1)
+        return first + dt.timedelta(days=(weekday - first.weekday()) % 7 + 7 * (n - 1))
+    last = dt.date(year + month // 12, month % 12 + 1, 1) - dt.timedelta(days=1)
+    return last - dt.timedelta(days=(last.weekday() - weekday) % 7)
+
+
+def _observed(day: dt.date) -> dt.date:
+    """Saturday holidays are observed Friday, Sunday ones Monday."""
+    return day + dt.timedelta(days={5: -1, 6: 1}.get(day.weekday(), 0))
+
+
+def market_holidays(year: int) -> set[dt.date]:
+    """NYSE full-day closures by the standard rules (one-off closures, such as
+    national days of mourning, aren't known)."""
+    days = {
+        _nth_weekday(year, 1, 0, 3),            # Martin Luther King Jr. Day
+        _nth_weekday(year, 2, 0, 3),            # Washington's Birthday
+        _easter(year) - dt.timedelta(days=2),   # Good Friday
+        _nth_weekday(year, 5, 0, -1),           # Memorial Day
+        _observed(dt.date(year, 7, 4)),         # Independence Day
+        _nth_weekday(year, 9, 0, 1),            # Labor Day
+        _nth_weekday(year, 11, 3, 4),           # Thanksgiving
+        _observed(dt.date(year, 12, 25)),       # Christmas
+    }
+    if year >= 2022:
+        days.add(_observed(dt.date(year, 6, 19)))   # Juneteenth
+    new_year = dt.date(year, 1, 1)
+    if new_year.weekday() != 5:   # NYSE doesn't move a Saturday New Year's Day to Dec 31
+        days.add(_observed(new_year))
+    return days
+
+
+def is_trading_day(day: dt.date) -> bool:
+    return day.weekday() < 5 and day not in market_holidays(day.year)
+
+
 def market_is_open(now: dt.datetime, extended: bool = False) -> bool:
-    """Weekday 09:30-16:05 ET, or 04:00-20:05 with extended hours."""
+    """Trading day 09:30-16:05 ET, or 04:00-20:05 with extended hours."""
     now = now.astimezone(ET)
-    if now.weekday() >= 5:
+    if not is_trading_day(now.date()):
         return False
     open_, close = (EXT_OPEN, EXT_CLOSE) if extended else (SESSION_OPEN, SESSION_CLOSE)
     last = (dt.datetime.combine(now.date(), close) + dt.timedelta(minutes=5)).time()
@@ -998,7 +1050,7 @@ def apply_state(scan: dict, cfg: dict, use_state: bool, now: dt.datetime) -> Non
                     is_new = not alerted(prior) or LEVEL_RANK[level] > LEVEL_RANK.get(
                         prior.get("alerted_level") or prior.get("level"), 0)
                 else:
-                    is_new = prior is None or LEVEL_RANK[level] > LEVEL_RANK[prior.get("level")]
+                    is_new = prior is None or LEVEL_RANK[level] > LEVEL_RANK.get(prior.get("level"), 0)
                 if is_new:
                     new_tfs.append(tf)
                 entry = {"level": level, "last_seen": stamp,
@@ -1351,6 +1403,177 @@ def lost_message(g: dict, cfg: dict, timeframes: list[str], now: dt.datetime) ->
                       "_★ = where the signal ended. Screening alert from the ETF signal scanner, not financial advice._"])
 
 
+# =========================================================================
+# Backtested 4h bearish setup (scripts/backtest_down_moves.py, Dec 2026)
+# =========================================================================
+# 3 of the 4 bearish conditions on the last *completed* regular-hours 4h candle
+# of the underlying (09:30-13:30 or 13:30-16:00 ET), confirmed by the candle
+# closing red and/or wicking above the upper band and closing back inside. Each
+# candle is checked once (shortly after 13:30 and 16:00) and posted as a trade
+# plan: inverse fund, entry, stop, target, time exit, size, track record.
+
+SETUP_STATE_FILE = SKILL_DIR / "state" / "bear_setups.json"
+SETUP_TF = "4h"
+_CONFIRM_TEXT = {"red_candle": "closed red", "band_rejection": "wicked above the upper band and closed back inside"}
+_COND_TEXT = {"rsi": "RSI", "stochrsi": "StochRSI", "macd": "MACD", "bollinger": "upper band"}
+
+
+def setup_config(cfg: dict) -> dict | None:
+    s = (cfg.get("setups") or {}).get("bear_4h") or {}
+    return s if s.get("enabled") else None
+
+
+def expected_setup_bar(now: dt.datetime) -> dt.datetime:
+    """Start of the latest regular-hours 4h candle that has closed by `now`."""
+    now = now.astimezone(ET)
+    day = now.date()
+    if is_trading_day(day) and now.time() >= SESSION_CLOSE:
+        return dt.datetime.combine(day, dt.time(13, 30), tzinfo=ET)
+    if is_trading_day(day) and now.time() >= dt.time(13, 30):
+        return dt.datetime.combine(day, SESSION_OPEN, tzinfo=ET)
+    day -= dt.timedelta(days=1)
+    while not is_trading_day(day):
+        day -= dt.timedelta(days=1)
+    return dt.datetime.combine(day, dt.time(13, 30), tzinfo=ET)
+
+
+def evaluate_setup(bars: pd.DataFrame, cfg: dict, scfg: dict) -> dict:
+    """The setup on the last bar of `bars` (pass completed candles only)."""
+    ind = compute_indicators(bars, cfg["indicators"])
+    ev = evaluate_direction(ind, "bear", cfg)
+    last = ind.iloc[-1]
+    confirmations = []
+    if last["close"] < last["open"]:
+        confirmations.append("red_candle")
+    if last["high"] > last["bb_upper"] and last["close"] < last["bb_upper"]:
+        confirmations.append("band_rejection")
+    wanted = set(scfg.get("confirm_any") or ["red_candle", "band_rejection"])
+    triggered = ev["met"] >= int(scfg.get("min_conditions", 3)) and bool(wanted & set(confirmations))
+    return {"triggered": triggered, "timeframe": SETUP_TF, "bar": ind.index[-1].isoformat(), "met": ev["met"],
+            "enabled": ev["enabled"], "conditions": ev["conditions"],
+            "confirmations": [c for c in confirmations if c in wanted],
+            "close": _num(last["close"]), "high": _num(last["high"]),
+            "indicators": {k: _num(last[k]) for k in ("rsi7", "rsi14", "stoch_k", "stoch_d", "bb_upper")
+                           if k in ind.columns}}
+
+
+def trade_plan(ticker: str, setup: dict, funds: list[dict], longs: list[dict], scfg: dict, risk: dict,
+               held: set[str] | None = None) -> dict:
+    """Entry / stop / target on the underlying, translated to each inverse fund,
+    plus which of the underlying's funds you already hold (dashboard positions)."""
+    entry = float(setup["close"])
+    stop_pct = float(scfg.get("stop_pct", 3.0)) / 100
+    target_pct = float(scfg.get("target_pct", 1.6)) / 100
+    risk_pct = float(risk.get("risk_per_trade_pct", 1.0)) / 100
+    cap = float(risk.get("max_position_pct", 25)) / 100
+    account = risk.get("account_value")
+    held = held or set()
+    legs = []
+    for f in sorted(funds, key=lambda e: -abs(e.get("leverage") or 1)):
+        lev = abs(f.get("leverage") or 1)
+        size = min(cap, risk_pct / (lev * stop_pct))
+        legs.append({"ticker": f["ticker"], "leverage": lev, "stop_loss_pct": lev * stop_pct,
+                     "target_gain_pct": lev * target_pct, "position_pct": size,
+                     "position_usd": round(size * float(account), 2) if account else None})
+    return {"underlying": ticker, "entry": round(entry, 2),
+            "stop": round(entry * (1 + stop_pct), 2), "target": round(entry * (1 - target_pct), 2),
+            "stop_pct": stop_pct, "target_pct": target_pct, "hold_days": scfg.get("hold_days", 2),
+            "legs": legs, "weak": ticker in set(scfg.get("weak_tickers") or []),
+            "holding_short": sorted(f["ticker"] for f in funds if f["ticker"] in held),
+            "holding_long": sorted([f["ticker"] for f in longs if f["ticker"] in held]
+                                   + ([ticker] if ticker in held else []))}
+
+
+def _pct(v: float, nd: int = 1) -> str:
+    return f"{v * 100:.{nd}f}%"
+
+
+def setup_message(item: dict, cfg: dict) -> str:
+    """Actionable Slack alert for the backtested bearish setup."""
+    st, plan = item["setup"], item["plan"]
+    rec = (setup_config(cfg) or {}).get("track_record") or {}
+    u = item["ticker"]
+    bar = dt.datetime.fromisoformat(st["bar"]).astimezone(ET)
+    end = "16:00" if bar.time() >= dt.time(13, 30) else "13:30"
+    i = st["indicators"]
+    met = ", ".join(_COND_TEXT[k] for k, v in st["conditions"].items() if v and k in _COND_TEXT)
+    lines = [f":chart_with_downwards_trend: **BEARISH 4h setup: {u}** ({item['name']}) · "
+             f"${plan['entry']:.2f} at the {bar:%a} {end} candle close"]
+    if plan["holding_long"]:
+        lines.append(f":warning: **You hold {', '.join(plan['holding_long'])}** (long {u}). "
+                     "This setup points the other way: consider tightening your stop or taking profit.")
+    if plan["holding_short"]:
+        lines.append(f"You already hold {', '.join(plan['holding_short'])}; adding more raises your risk on {u}.")
+    if not plan["legs"]:
+        lines.append("No inverse fund is mapped for this ETF; puts or a short would be the way to act on it.")
+    else:
+        lines.append("**Short via:** " + ", ".join(f"{leg['ticker']} ({leg['leverage']:g}x inverse)" for leg in plan["legs"]))
+        lead = plan["legs"][0]
+        size = f"{lead['ticker']} ≈ {_pct(lead['position_pct'], 0)} of the account"
+        if lead["position_usd"]:
+            size += f" (${lead['position_usd']:,.0f})"
+        lines += [
+            f"• **Entry:** at the next open, {u} near ${plan['entry']:.2f}. Skip it if {u} already opens below ${plan['target']:.2f}.",
+            f"• **Stop:** {u} trades above ${plan['stop']:.2f} (+{_pct(plan['stop_pct'])}), about -{_pct(lead['stop_loss_pct'])} on {lead['ticker']}.",
+            f"• **Target:** {u} ${plan['target']:.2f} (-{_pct(plan['target_pct'])}), about +{_pct(lead['target_gain_pct'])} on {lead['ticker']}. "
+            f"Otherwise exit after {plan['hold_days']} trading days.",
+            f"• **Size:** risking {(cfg.get('risk') or {}).get('risk_per_trade_pct', 1.0):g}% of the account, {size}.",
+        ]
+    if rec:
+        lines.append(f"• **Track record:** {_pct(rec['win_rate'], 0)} of these setups fell within {plan['hold_days']} days "
+                     f"(random: {_pct(rec['random_win_rate'], 0)}), average drop {_pct(rec['avg_move'], 2)} "
+                     f"(all ETFs, {rec.get('period', 'backtest')}).")
+    lines.append(f"• **Why:** {st['met']}/{st['enabled']} bearish conditions ({met}); the candle "
+                 + " and ".join(_CONFIRM_TEXT[c] for c in st["confirmations"])
+                 + f". RSI 7/14 {_fmt(i.get('rsi7'))}/{_fmt(i.get('rsi14'))}, StochRSI {_fmt(i.get('stoch_k'))}/{_fmt(i.get('stoch_d'))}, "
+                 f"upper band ${_fmt(i.get('bb_upper'), 2)}.")
+    if plan["weak"]:
+        lines.append(f":warning: **Weak ETF for this setup:** it lost money on {u} in the backtest. Consider passing or going smaller.")
+    lines += ["", "_Trade idea from the ETF scanner, not financial advice. You decide and place any trade._"]
+    return "\n".join(lines)
+
+
+def add_bear_setups(scan: dict, cfg: dict, now: dt.datetime, use_state: bool = True) -> None:
+    """Check each underlying's latest completed regular-hours 4h candle for the
+    setup (once per candle) and put triggered ones in scan["setups"]."""
+    scan["setups"] = []
+    scfg = setup_config(cfg)
+    if not scfg:
+        return
+    st = _read_json(SETUP_STATE_FILE) if use_state else {}
+    checked, posted = st.get("checked", {}), st.get("posted", {})
+    want = expected_setup_bar(now).isoformat()
+    need = min_bars_needed(cfg["indicators"])
+    held = {p["ticker"] for p in read_positions()} if use_state else set()
+    risk = dict(cfg.get("risk") or {}, account_value=account_value(cfg) if use_state else (cfg.get("risk") or {}).get("account_value"))
+    for res in scan.get("results", []):
+        t = res["ticker"]
+        if res.get("role") != "underlying" or checked.get(t) == want:
+            continue
+        try:
+            bars, _source, _note = _check_bars(cfg, t, now)
+            bars = drop_forming_bar(bars, SETUP_TF, now, SESSION_CLOSE)
+            if len(bars) < need:
+                raise RuntimeError(f"only {len(bars)} regular-hours 4h candles, need {need}")
+            setup = evaluate_setup(bars, cfg, scfg)
+        except Exception as exc:
+            scan.setdefault("errors", []).append({"ticker": t, "timeframe": "4h setup",
+                                                  "error": f"{type(exc).__name__}: {exc}"[:300]})
+            continue
+        if setup["bar"] == want:          # the data has the candle we expected: done until the next one
+            checked[t] = want
+        if not setup["triggered"]:
+            continue
+        new = posted.get(t) != setup["bar"]
+        posted[t] = setup["bar"]
+        scan["setups"].append({"ticker": t, "name": res.get("name", t), "new": new, "setup": setup,
+                               "plan": trade_plan(t, setup, res.get("trade_bear", []), res.get("trade_bull", []),
+                                                  scfg, risk, held)})
+    if use_state:
+        SETUP_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SETUP_STATE_FILE.write_text(json.dumps({"checked": checked, "posted": posted}, indent=2))
+
+
 def build_notification(scan: dict, cfg: dict) -> dict | None:
     """Slack messages (one per ticker) for alerts with a new trigger at slack.levels."""
     slack = cfg.get("slack") or {}
@@ -1359,17 +1582,20 @@ def build_notification(scan: dict, cfg: dict) -> dict | None:
     levels, tfs, dirs = _alert_filters(slack, scan.get("timeframes") or [])
     fresh = [a for a in scan.get("alerts", []) if _postable(a, slack, scan.get("timeframes"))]
     quick = [a for a in scan.get("mtf_alerts", []) if a["new"]]
+    setups = [x for x in scan.get("setups", []) if x["new"]]
     lost = [g for g in scan.get("lost", []) if g["direction"] in dirs and set(g["lost"]) & tfs] \
         if slack.get("lost_messages", True) else []
-    if not fresh and not quick and not lost:
+    if not fresh and not quick and not lost and not setups:
         return None
     now = dt.datetime.fromisoformat(scan["scanned_at"]) if scan.get("scanned_at") else dt.datetime.now(tz=ET)
     return {"channel_id": slack["channel_id"], "channel_name": slack.get("channel_name"),
-            "count": len(fresh) + len(quick) + len(lost), "lost_count": len(lost),
-            "messages": [alert_message(a, cfg, scan["timeframes"]) for a in fresh]
+            "count": len(setups) + len(fresh) + len(quick) + len(lost), "lost_count": len(lost),
+            "messages": [setup_message(x, cfg) for x in setups]
+                        + [alert_message(a, cfg, scan["timeframes"]) for a in fresh]
                         + [mtf_short_message(a, cfg) for a in quick]
                         + [lost_message(g, cfg, scan["timeframes"], now) for g in lost],
-            "charts": [chart_target(a, levels, [t for t in scan["timeframes"] if t in tfs]) for a in fresh]
+            "charts": [None] * len(setups)
+                      + [chart_target(a, levels, [t for t in scan["timeframes"] if t in tfs]) for a in fresh]
                       + [None] * (len(quick) + len(lost))}
 
 
@@ -1396,7 +1622,7 @@ def format_text(scan: dict, cfg: dict, show_all: bool) -> str:
         f"[{rules['rsi'].get('require', 'all')}]  StochRSI({s['smooth_k']},{s['smooth_d']},{s['rsi_length']},{s['stoch_length']}) "
         f"<{rules['stochrsi']['oversold']}/>{rules['stochrsi']['overbought']} [{rules['stochrsi'].get('line', 'both')}]  "
         f"MACD({m['fast']},{m['slow']},{m['signal']})  BB({b['length']},{b['stddev']}) [{rules['bollinger'].get('mode', 'touch')}]  "
-        f"window={rules.get('window_bars', 3)} bars",
+        f"window={rules.get('window_bars', 1)} bars",
         "",
     ]
     for direction, title in (("bull", "BULLISH  (oversold, MACD turning up, lower-band pierce)"),
@@ -1426,6 +1652,17 @@ def format_text(scan: dict, cfg: dict, show_all: bool) -> str:
         still = ", ".join(f"{lvl} on {tf}" for tf, lvl in g["still"].items()) or "nothing"
         lines.append(f"ENDED  {g['ticker']} {'bullish' if g['direction'] == 'bull' else 'bearish'} {g['level']} "
                      f"on {', '.join(g['lost'])}  (still: {still})")
+    if setup_config(cfg) and "setups" in scan:
+        lines.append("== 4h BEARISH SETUPS  (backtested; last completed regular-hours 4h candle)")
+        if not scan["setups"]:
+            lines.append("   (none)")
+        for item in scan["setups"]:
+            plan, st = item["plan"], item["setup"]
+            legs = ", ".join(f"{leg['ticker']} {leg['leverage']:g}x" for leg in plan["legs"]) or "(none mapped)"
+            lines.append(f" {'NEW' if item['new'] else '   '} {item['ticker']:<5} {st['met']}/{st['enabled']} "
+                         f"+{'/'.join(st['confirmations'])}  entry {plan['entry']:.2f}  stop {plan['stop']:.2f}  "
+                         f"target {plan['target']:.2f}  via {legs}{'  (weak ETF)' if plan['weak'] else ''}")
+        lines.append("")
     if scan.get("cleared"):
         lines.append("Cleared since last scan: " + ", ".join(scan["cleared"]))
     if scan["errors"]:
@@ -1510,13 +1747,13 @@ def seconds_until_next_run(now: dt.datetime, interval_min: int, align: bool, del
 
 
 def next_session_start(now: dt.datetime, extended: bool) -> dt.datetime:
-    """Next weekday session open after `now` (exchange holidays not detected)."""
+    """Next trading-day session open after `now` (skips weekends and NYSE holidays)."""
     open_ = EXT_OPEN if extended else SESSION_OPEN
     now = now.astimezone(ET)
     day = now.date()
     while True:
         start = dt.datetime.combine(day, open_, tzinfo=ET)
-        if start > now and start.weekday() < 5:
+        if start > now and is_trading_day(day):
             return start
         day += dt.timedelta(days=1)
 
@@ -1546,7 +1783,7 @@ def update_status(now: dt.datetime, cfg: dict, scan: dict | None) -> list[str]:
             msgs.append(
                 f":octagonal_sign: **ETF scanner stopped for the day** · {now_et:%a %b %d %H:%M} ET, "
                 f"outside scan hours ({hours}). Last scan {last_txt} ET. "
-                f"Next scans start {nxt:%a %b %d %H:%M} ET (exchange holidays aren't detected).")
+                f"Next scans start {nxt:%a %b %d %H:%M} ET.")
             st.update(running=False, stopped_at=now_et.isoformat(timespec="seconds"))
     else:
         failures = sum(1 for e in scan["errors"] if not e.get("timeframe"))
@@ -1714,10 +1951,18 @@ def scan_once(cfg: dict, args) -> dict:
     scan = run_scan(cfg, only, now)
     apply_state(scan, cfg, use_state=not args.no_state, now=now)
     frames = scan.pop("_frames", {})
+    scan["sparks"] = spark_series(frames, scan.get("timeframes") or [])
     if not args.no_state:
         track_ma_moves(scan, cfg, frames, now)
     msgs = update_status(now, cfg, scan) if track else []
     add_4h_checks(scan, cfg)
+    if not args.no_state:
+        acct = sync_webull_account(cfg, now)
+        if acct:
+            scan["account_sync"] = {k: v for k, v in acct.items() if k not in ("positions", "fields")}
+            if acct.get("error"):
+                scan["errors"].append({"ticker": "Webull account", "error": acct["error"]})
+    add_bear_setups(scan, cfg, now, use_state=not args.no_state)
     signals = build_notification(scan, cfg)
     chart_frames = dict(frames)
     if not args.no_state:
@@ -2193,6 +2438,63 @@ def entry_check_text(c: dict) -> list[str]:
 
 POSITIONS_FILE = SKILL_DIR / "state" / "positions.json"          # written by the dashboard
 POSITION_ALERTS_FILE = SKILL_DIR / "state" / "position_alerts.json"   # written by the scanner
+ACCOUNT_FILE = SKILL_DIR / "state" / "account.json"            # Webull account value + last sync
+ACCOUNT_HISTORY_KEEP = 2000                              # account values kept for the web dashboard chart
+
+
+def webull_account_settings(cfg: dict) -> dict:
+    w = cfg.get("webull_account") or {}
+    return {"enabled": bool(w.get("enabled", False)), "sync_minutes": float(w.get("sync_minutes", 15)),
+            "account_id": w.get("account_id") or None}
+
+
+def sync_webull_account(cfg: dict, now: dt.datetime, force: bool = False, show_fields: bool = False,
+                        write: bool = True) -> dict | None:
+    """Copy Webull holdings into state/positions.json and the account value into
+    state/account.json (read-only on the Webull side). Runs at most every
+    webull_account.sync_minutes unless forced; never raises. Returns a summary
+    ({"error": ...} on failure), or None when it didn't run."""
+    opts = webull_account_settings(cfg)
+    if not (opts["enabled"] or force):
+        return None
+    state = _read_json(ACCOUNT_FILE)
+    try:
+        last = dt.datetime.fromisoformat(state["synced_at"])
+        due = (now - last).total_seconds() >= opts["sync_minutes"] * 60
+    except (KeyError, TypeError, ValueError):
+        due = True
+    if not (due or force):
+        return None
+    stamp = now.astimezone(ET).isoformat(timespec="seconds")
+    try:
+        import webull_account as wa
+        got = wa.fetch(opts["account_id"], show_fields=show_fields)
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"[:300]
+        if write:
+            write_json_atomic(ACCOUNT_FILE, {**state, "error": err, "error_at": stamp, "synced_at": stamp})
+        return {"error": err}
+    existing = [p for p in (_read_json(POSITIONS_FILE).get("positions") or []) if isinstance(p, dict)]
+    merged, summary = wa.merge_positions(existing, got["positions"], now)
+    if write:
+        write_json_atomic(POSITIONS_FILE, {"positions": merged})
+        history = [h for h in (state.get("history") or []) if isinstance(h, list) and len(h) == 2]
+        if got["account_value"] is not None:
+            history = (history + [[stamp, got["account_value"]]])[-ACCOUNT_HISTORY_KEEP:]
+        write_json_atomic(ACCOUNT_FILE, {"synced_at": stamp, "account_value": got["account_value"], "cash": got["cash"],
+                                         "account": f"...{got['account_id_suffix']}", "positions": len(got["positions"]),
+                                         "error": None, "history": history})
+    return {**summary, "account_value": got["account_value"], "cash": got["cash"],
+            "positions": got["positions"], "fields": got.get("fields")}
+
+
+def account_value(cfg: dict) -> float | None:
+    """risk.account_value from config, else the last Webull sync's account value."""
+    v = (cfg.get("risk") or {}).get("account_value")
+    if v:
+        return float(v)
+    got = _read_json(ACCOUNT_FILE).get("account_value")
+    return float(got) if isinstance(got, (int, float)) and got > 0 else None
 
 
 def read_positions() -> list[dict]:
@@ -2469,6 +2771,26 @@ def selection_message(cfg: dict, selection: list[str] | None) -> str | None:
             "No alerts for the others.")
 
 
+SPARK_BARS = 120
+
+
+def spark_series(frames: dict, timeframes: list[str], bars: int = SPARK_BARS) -> dict:
+    """Recent closes per ticker for the web dashboard's charts: {ticker: {"tf", "t": [epoch s], "c": [...]}},
+    from the 1h frame when there is one (else the first timeframe scanned)."""
+    order = (["1h"] if "1h" in timeframes else []) + [tf for tf in timeframes if tf != "1h"]
+    out: dict[str, dict] = {}
+    for tf in order:
+        for (ticker, ftf), frame in frames.items():
+            if ftf != tf or ticker in out or frame is None or "close" not in getattr(frame, "columns", []):
+                continue
+            tail = frame["close"].dropna().iloc[-bars:]
+            if len(tail) < 2:
+                continue
+            out[ticker] = {"tf": tf, "t": [int(ts.timestamp()) for ts in tail.index],
+                           "c": [round(float(v), 4) for v in tail.values]}
+    return out
+
+
 def scan_summary(scan: dict, forced: bool = False) -> dict:
     """The parts of a scan the dashboard shows: per-ticker, per-timeframe
     level/lean, the alerts and the errors."""
@@ -2489,7 +2811,8 @@ def scan_summary(scan: dict, forced: bool = False) -> dict:
                      "trade_bull": [describe_etf(e) for e in r.get("trade_bull", [])],
                      "trade_bear": [describe_etf(e) for e in r.get("trade_bear", [])],
                      "timeframes": tfs, "alerts": alerts.get(r["ticker"], []),
-                     "quick_short": (r.get("mtf_short") or {}).get("tier")})
+                     "quick_short": (r.get("mtf_short") or {}).get("tier"),
+                     "spark": (scan.get("sparks") or {}).get(r["ticker"])})
     return {"scanned_at": scan["scanned_at"], "forced": forced, "timeframes": scan["timeframes"],
             "session": scan.get("session"), "tickers_scanned": scan["tickers_scanned"],
             "source": scan.get("source"), "requested_source": scan.get("requested_source"),
@@ -2501,6 +2824,9 @@ def scan_summary(scan: dict, forced: bool = False) -> dict:
                       "price": g["price"], "funds": [describe_etf(e) for e in g["trade"]]}
                      for g in scan.get("lost", [])],
             "posted": scan.get("posted", 0),
+            "setups": [{"ticker": i["ticker"], "name": i["name"], "new": i["new"], "bar": i["setup"]["bar"],
+                        "met": i["setup"]["met"], "confirmations": i["setup"]["confirmations"], "plan": i["plan"]}
+                       for i in scan.get("setups", [])],
             "errors": scan["errors"][:50], "error_count": len(scan["errors"]), "rows": rows}
 
 
@@ -2794,6 +3120,11 @@ def main(argv=None) -> int:
     p.add_argument("--alpaca-check", action="store_true", help="test the saved Alpaca keys with one small request")
     p.add_argument("--webull-login", action="store_true",
                    help="log in to the Webull OpenAPI (approve the request in the Webull app), check data access, and exit")
+    p.add_argument("--webull-positions", action="store_true",
+                   help="read your Webull positions and account value (read-only), save them for the dashboard "
+                        "and alerts (not with --no-state), print them, and exit")
+    p.add_argument("--show-fields", action="store_true",
+                   help="with --webull-positions: also print the field NAMES Webull's responses used (no values)")
     p.add_argument("--check", metavar="TICKER[,TICKER]",
                    help="before buying: does the 4h chart of each fund's underlying lean your way? (e.g. SOXL,SOXS)")
     p.add_argument("--positions", action="store_true",
@@ -2914,6 +3245,30 @@ def main(argv=None) -> int:
         print(("Webull: " if result["ok"] else "Webull problem: ") + result["message"]
               + (f" (login valid until {exp:%a %b %d})" if result["ok"] and exp else ""), flush=True)
         return 0 if result["ok"] else 1
+
+    if args.webull_positions:
+        got = sync_webull_account(cfg, dt.datetime.now(tz=ET), force=True, show_fields=args.show_fields,
+                                  write=not args.no_state)
+        if got.get("error"):
+            print(f"Webull account problem: {got['error']}", file=sys.stderr, flush=True)
+            return 1
+        val = got.get("account_value")
+        print(f"Webull account value: {'$' + format(val, ',.2f') if val else 'not found'}"
+              + (f"   cash: ${got['cash']:,.2f}" if got.get("cash") is not None else ""))
+        print(f"{'TICKER':<8}{'SHARES':>10}{'AVG COST':>12}{'PRICE':>12}{'P&L':>12}")
+        for h in got["positions"]:
+            print(f"{h['ticker']:<8}{h['shares']:>10g}{h['cost']:>12,.2f}"
+                  f"{(format(h['price'], ',.2f') if h['price'] else '-'):>12}"
+                  f"{(format(h['unrealized_pl'], ',.2f') if h['unrealized_pl'] is not None else '-'):>12}")
+        if not got["positions"]:
+            print("(no stock/ETF positions found)")
+        if not args.no_state:
+            print(f"Saved: {got['webull']} Webull positions, {got['manual_kept']} manual kept, "
+                  f"{got['manual_replaced']} manual replaced by Webull's"
+                  + (f"; no longer held: {', '.join(got['closed'])}" if got["closed"] else "") + ".")
+        for name, fields in (got.get("fields") or {}).items():
+            print(f"\n{name} fields: {', '.join(fields) or '(empty)'}")
+        return 0
 
     if args.check:
         results, failed = [], False

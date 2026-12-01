@@ -8,7 +8,7 @@ interval_minutes: 15
 
 # Skip scans outside trading hours: Mon-Fri 04:00-20:00 ET with data.include_prepost,
 # otherwise 09:30-16:00 ET.
-# Pass --force to scan anyway. Exchange holidays are not detected.
+# NYSE holidays are skipped too. Pass --force to scan anyway.
 market_hours_only: true
 
 # Standalone --loop only: start each scan on an interval boundary (+ delay).
@@ -146,6 +146,32 @@ multi_timeframe_short:
   min_conditions: 2
   min_charts: 2
   vix_max: 16
+
+# ---------------------------------------------------------------- 4h bearish setup (backtested)
+# From scripts/backtest_down_moves.py (Dec 2026, 30 ETFs): 3 of the 4 bearish
+# conditions on a completed regular-hours 4h candle that also closed red or
+# wicked above the upper band and closed back inside. Out of sample, 61-63% of
+# these fell within 2 days vs 51% for random entries. Checked once per 4h candle
+# (after 13:30 and 16:00 ET) and posted as a trade plan.
+setups:
+  bear_4h:
+    enabled: true
+    min_conditions: 3                          # of the 4 bearish conditions above
+    confirm_any: [red_candle, band_rejection]  # closed red, and/or wicked above the band and closed inside
+    # Trade plan on the underlying (inverse funds move roughly leverage x this).
+    stop_pct: 3.0       # 75th-percentile move against the trade; tighter stops got hit often
+    target_pct: 1.6     # median best move within the holding period
+    hold_days: 2        # exit at the close of the 2nd trading day if neither is hit
+    # The setup lost money on these in the backtest; alerts still post, with a warning.
+    weak_tickers: [QQQ, XLK, XLY, XBI, GDX, GLD, INDA, IWM, SPY]
+    track_record: {win_rate: 0.62, random_win_rate: 0.51, avg_move: 0.0085, period: "4h backtest, Dec 2024-Dec 2026"}
+
+# Position size in trade plans: sized so hitting the stop loses
+# risk_per_trade_pct of the account. account_value (USD) adds dollar amounts.
+risk:
+  risk_per_trade_pct: 1.0
+  max_position_pct: 25
+  account_value: null
 
 # ---------------------------------------------------------------- Slack alerts
 # When a timeframe newly triggers at one of `levels`, the scan output includes
@@ -310,6 +336,18 @@ ma_moves:
 positions:
   loss_alert_pct: 10
   repeat_every_pct: 10
+
+# Read-only Webull account sync: copies your Webull holdings (average cost and
+# shares) into the dashboard's positions, so loss alerts and the trade plans'
+# "you hold ..." warnings use them, and the account value into state/account.json
+# to size trade plans in dollars. Uses webull_credentials.yaml and the approved
+# login token; never places or changes orders. A manual position for a ticker
+# Webull holds is replaced by Webull's. Test it first with:
+#   python scripts/scan.py --webull-positions --no-state --show-fields
+webull_account:
+  enabled: false
+  sync_minutes: 15
+  account_id: null      # null = the first account Webull lists
 
 # ---------------------------------------------------------------- universe
 # underlying = what gets scanned.

@@ -16,6 +16,13 @@ import scan  # noqa: E402
 ET = scan.ET
 
 
+@pytest.fixture(autouse=True)
+def _isolated_setup_state(tmp_path, monkeypatch):
+    """Keep the 4h-setup and account state of test scans out of the real state folder."""
+    monkeypatch.setattr(scan, "SETUP_STATE_FILE", tmp_path / "bear_setups.json")
+    monkeypatch.setattr(scan, "ACCOUNT_FILE", tmp_path / "account.json")
+
+
 @pytest.fixture
 def cfg():
     return scan.load_config(SKILL / "config.yaml")
@@ -530,6 +537,25 @@ def test_next_session_start():
     assert scan.next_session_start(fri_night, True) == dt.datetime(2026, 11, 9, 4, 0, tzinfo=ET)
     early = dt.datetime(2026, 11, 5, 3, 0, tzinfo=ET)
     assert scan.next_session_start(early, False) == dt.datetime(2026, 11, 5, 9, 30, tzinfo=ET)
+    wed_before_thanksgiving = dt.datetime(2026, 11, 25, 20, 10, tzinfo=ET)
+    assert scan.next_session_start(wed_before_thanksgiving, True) == dt.datetime(2026, 11, 27, 4, 0, tzinfo=ET)
+
+
+@pytest.mark.parametrize("year, expected", [
+    # NYSE's published schedules
+    (2026, ["01-01", "01-19", "02-16", "04-03", "05-25", "06-19", "07-03", "09-07", "11-26", "12-25"]),
+    (2027, ["01-01", "01-18", "02-15", "03-26", "05-31", "06-18", "07-05", "09-06", "11-25", "12-24"]),
+    (2028, ["01-17", "02-21", "04-14", "05-29", "06-19", "07-04", "09-04", "11-23", "12-25"]),  # Sat Jan 1 not moved
+])
+def test_market_holidays(year, expected):
+    assert sorted(d.strftime("%m-%d") for d in scan.market_holidays(year)) == expected
+
+
+def test_market_closed_on_holidays():
+    thanksgiving = dt.datetime(2026, 11, 26, 11, 0, tzinfo=ET)
+    assert not scan.market_is_open(thanksgiving)
+    assert not scan.market_is_open(thanksgiving, extended=True)
+    assert scan.market_is_open(dt.datetime(2026, 11, 27, 11, 0, tzinfo=ET))
 
 
 def fake_scan(scanned, failed):
@@ -2463,3 +2489,115 @@ def test_source_schedule_premarket_alpaca_then_webull(cfg, monkeypatch):
     assert asked == [("alpaca", "alpaca"), ("webull", "webull")]
     assert early["requested_source"] == "alpaca" and late["requested_source"] == "webull"
     assert early["source"] == late["source"] == "yfinance"                                   # both fell back
+
+
+# ---------------------------------------------------------------- backtested 4h bearish setup
+
+def bear_frame(**overrides):
+    """80 candles: RSI/StochRSI overbought, MACD rolling over, last candle wicking above the band and closing red."""
+    cols = dict(rsi7=[80.0], rsi14=[75.0], stoch_k=[95.0], stoch_d=[90.0],
+                macd_hist=[0.9, 0.6, 0.3, 0.1], high=[106.0], open=[104.0], close=[103.0])
+    cols.update(overrides)
+    df = frame(n=80, **cols)
+    df.index = pd.date_range("2026-10-20 09:30", periods=80, freq="4h", tz=ET)
+    return df
+
+
+def test_setup_needs_three_conditions_and_a_confirmation(cfg, monkeypatch):
+    scfg = scan.setup_config(cfg)
+    monkeypatch.setattr(scan, "compute_indicators", lambda bars, ind_cfg: bars)
+    st = scan.evaluate_setup(bear_frame(), cfg, scfg)
+    assert st["triggered"] and st["met"] == 4 and st["confirmations"] == ["red_candle", "band_rejection"]
+    assert not scan.evaluate_setup(bear_frame(open=[102.0], close=[103.0], high=[103.5]), cfg, scfg)["triggered"]
+    st = scan.evaluate_setup(bear_frame(stoch_k=[50.0], stoch_d=[50.0]), cfg, scfg)            # 3/4 + confirmation
+    assert st["triggered"] and st["met"] == 3
+    two = bear_frame(stoch_k=[50.0], stoch_d=[50.0], rsi7=[50.0], rsi14=[50.0])
+    assert not scan.evaluate_setup(two, cfg, scfg)["triggered"]
+
+
+def test_expected_setup_bar():
+    at = lambda d, h, m: scan.expected_setup_bar(dt.datetime(2026, 11, d, h, m, tzinfo=ET))
+    assert at(5, 13, 45) == dt.datetime(2026, 11, 5, 9, 30, tzinfo=ET)       # Thu after the first close
+    assert at(5, 16, 15) == dt.datetime(2026, 11, 5, 13, 30, tzinfo=ET)
+    assert at(6, 10, 0) == dt.datetime(2026, 11, 5, 13, 30, tzinfo=ET)       # Fri morning: Thu's last
+    assert at(9, 8, 0) == dt.datetime(2026, 11, 6, 13, 30, tzinfo=ET)        # Mon pre-market: Fri's last
+    assert at(27, 10, 0) == dt.datetime(2026, 11, 25, 13, 30, tzinfo=ET)     # day after Thanksgiving
+
+
+def test_trade_plan_math_and_holdings(cfg):
+    scfg = scan.setup_config(cfg)
+    bears = [{"ticker": "SDS", "leverage": -2.0}, {"ticker": "SPXS", "leverage": -3.0}]
+    bulls = [{"ticker": "SPXL", "leverage": 3.0}]
+    plan = scan.trade_plan("XLE", {"close": 100.0}, bears, bulls, scfg,
+                           {"risk_per_trade_pct": 1.0, "max_position_pct": 25, "account_value": 50_000}, {"SPXL"})
+    assert plan["stop"] == 103.0 and plan["target"] == 98.4 and not plan["weak"]
+    lead = plan["legs"][0]
+    assert lead["ticker"] == "SPXS"                                     # highest leverage first
+    assert lead["stop_loss_pct"] == pytest.approx(0.09) and lead["target_gain_pct"] == pytest.approx(0.048)
+    assert lead["position_pct"] == pytest.approx(0.01 / 0.09) and lead["position_usd"] == pytest.approx(5555.56)
+    assert plan["holding_long"] == ["SPXL"] and plan["holding_short"] == []
+    capped = scan.trade_plan("XLE", {"close": 100.0}, bears, [], dict(scfg, stop_pct=0.5), {})
+    assert capped["legs"][0]["position_pct"] == 0.25
+    assert scan.trade_plan("QQQ", {"close": 1.0}, [], [], scfg, {})["weak"]
+
+
+def setup_world(monkeypatch, tmp_path, candle_start="2026-11-05 13:30", positions=()):
+    """A scan of XLE whose latest completed 4h candle (starting `candle_start`) has the setup."""
+    monkeypatch.setattr(scan, "POSITIONS_FILE", tmp_path / "positions.json")
+    scan.write_json_atomic(scan.POSITIONS_FILE, {"positions": [
+        {"id": t, "ticker": t, "entry": 10.0, "opened": "2026-11-01"} for t in positions]})
+    bars = bear_frame(close=[92.10], open=[93.0], high=[92.6], bb_upper=[92.5])
+    bars.index = pd.date_range(end=pd.Timestamp(candle_start, tz=ET), periods=len(bars), freq="4h")
+    calls = []
+    monkeypatch.setattr(scan, "compute_indicators", lambda b, ind_cfg: b)
+    monkeypatch.setattr(scan, "_check_bars", lambda cfg, t, now=None: (calls.append(t) or bars, "csv", None))
+    s = scan_with({"4h": (None, 0)}, ticker="XLE")
+    res = s["results"][0]
+    res.update(name="Energy", role="underlying",
+               trade_bear=[{"ticker": "ERY", "leverage": -2.0, "type": "inverse leveraged"}],
+               trade_bull=[{"ticker": "ERX", "leverage": 2.0, "type": "leveraged"}])
+    s.update(scanned_at="2026-11-05T16:15:00-05:00", tickers_scanned=1, errors=[], alerts=[])
+    return s, calls
+
+
+def test_setup_alert_is_a_trade_plan_posted_once_per_candle(cfg, tmp_path, monkeypatch):
+    s, calls = setup_world(monkeypatch, tmp_path)
+    scan.add_bear_setups(s, cfg, dt.datetime(2026, 11, 5, 16, 15, tzinfo=ET))
+    note = scan.build_notification(s, cfg)
+    assert note["count"] == 1 and note["charts"] == [None]
+    msg = note["messages"][0]
+    for text in ("BEARISH 4h setup: XLE", "$92.10 at the Thu 16:00 candle close", "ERY (2x inverse)",
+                 "near $92.10", "above $94.86 (+3.0%)", "-6.0% on ERY", "$90.63 (-1.6%)", "+3.2% on ERY",
+                 "after 2 trading days", "ERY ≈ 17% of the account", "62% of these setups", "random: 51%",
+                 "4/4 bearish conditions (RSI, StochRSI, MACD, upper band)", "closed red and wicked above"):
+        assert text in msg, text
+    assert "You hold" not in msg and "Weak ETF" not in msg
+    assert "XLE" in scan.format_text(s, cfg, False)
+
+    s, calls = setup_world(monkeypatch, tmp_path)                       # same candle, later scan: not re-checked
+    scan.add_bear_setups(s, cfg, dt.datetime(2026, 11, 5, 16, 30, tzinfo=ET))
+    assert calls == [] and scan.build_notification(s, cfg) is None
+    s, calls = setup_world(monkeypatch, tmp_path, candle_start="2026-11-06 09:30")   # next candle: new alert
+    scan.add_bear_setups(s, cfg, dt.datetime(2026, 11, 6, 13, 45, tzinfo=ET))
+    assert calls == ["XLE"] and scan.build_notification(s, cfg)["count"] == 1
+
+
+def test_setup_retries_until_the_expected_candle_arrives(cfg, tmp_path, monkeypatch):
+    s, calls = setup_world(monkeypatch, tmp_path, candle_start="2026-11-05 09:30")   # data lags one candle
+    scan.add_bear_setups(s, cfg, dt.datetime(2026, 11, 5, 16, 15, tzinfo=ET))
+    s, calls = setup_world(monkeypatch, tmp_path, candle_start="2026-11-05 09:30")
+    scan.add_bear_setups(s, cfg, dt.datetime(2026, 11, 5, 16, 30, tzinfo=ET))
+    assert calls == ["XLE"] and not s["setups"][0]["new"]               # checked again, but not re-posted
+
+
+def test_setup_alert_flags_holdings(cfg, tmp_path, monkeypatch):
+    s, _ = setup_world(monkeypatch, tmp_path, positions=("ERX",))
+    scan.add_bear_setups(s, cfg, dt.datetime(2026, 11, 5, 16, 15, tzinfo=ET))
+    assert "You hold ERX** (long XLE)" in scan.setup_message(s["setups"][0], cfg)
+
+
+def test_setup_disabled(cfg, tmp_path, monkeypatch):
+    cfg["setups"]["bear_4h"]["enabled"] = False
+    s, calls = setup_world(monkeypatch, tmp_path)
+    scan.add_bear_setups(s, cfg, dt.datetime(2026, 11, 5, 16, 15, tzinfo=ET))
+    assert s["setups"] == [] and calls == []

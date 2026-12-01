@@ -116,9 +116,9 @@ these are covered in [section 4.5](#45-other-alerts-pattern-alerts-daily-method-
 Separately from the scans, the loop posts the morning outlook on weekdays from
 08:00 ET, and a "still alive" heartbeat to `#heartbeat` every 30 minutes.
 
-Outside 04:00-20:00 ET on weekdays the scan is skipped. The first skipped scan
-of the evening posts "Stopped for the day" with the time scans resume.
-Exchange holidays are not detected.
+Outside 04:00-20:00 ET on trading days the scan is skipped, as are weekends and
+NYSE holidays. The first skipped scan of the evening posts "Stopped for the day"
+with the time scans resume.
 
 ## 3. The indicators
 
@@ -203,6 +203,24 @@ quick trade: a +3% target, or take +1% after a day. VIX above 16 blocks these
 alerts, because in testing the rule lost money in volatile markets. If VIX can't
 be fetched, quick shorts are skipped for that scan and the problem is listed in
 the scan's errors.
+
+### 4.3b 4h bearish setup with a trade plan (bearish → inverse fund)
+
+Checked once per completed **regular-hours 4h candle** of each underlying (so
+just after 13:30 and 16:00 ET): at least 3 of the 4 bearish conditions, and the
+candle **closed red** and/or **wicked above the upper band and closed back
+inside**. It's posted as a trade plan:
+
+- the inverse fund(s), with the entry (next open, skipped if the underlying
+  already opens past the target)
+- a stop at +3% on the underlying and a target at −1.6%, each translated to the
+  fund (about leverage × that), with a 2-trading-day time exit
+- a position size that loses 1% of the account at the stop (`risk:` in config)
+- the backtest's track record, and a warning on ETFs where it lost money
+- a warning if the dashboard's positions hold a **long** fund on that ETF (time
+  to tighten the stop) or already hold the inverse fund
+
+It comes from `backtest_down_moves.py` (section 12) and is set under `setups.bear_4h`.
 
 ### 4.4 The ⏳ "MACD hasn't turned yet" note
 
@@ -326,6 +344,31 @@ and optionally the number of shares. Positions are saved in
 Each loss level is posted once. A level is recorded only after Slack accepts the
 post, so a failed post is retried on the next scan. Nothing is ever sold.
 `scan.py --positions` shows the same table in a terminal.
+
+### Positions from Webull (read-only)
+
+With `webull_account.enabled: true`, every `sync_minutes` (15) the scanner reads
+your Webull holdings and account value with the same App Key and approved login
+as the market data. It only asks Webull for the account list, balance and
+positions; it never places, changes or cancels an order.
+
+- Each stock/ETF holding becomes a position (`webull-TICKER`) with Webull's
+  average cost and share count, so loss alerts, the dashboard and the trade
+  plans' "you hold ..." warnings use your real positions. A manual entry for a
+  ticker Webull holds is replaced; manual entries for anything else stay.
+- The account value goes to `state/account.json` and sizes trade plans in
+  dollars (`risk.account_value` in config overrides it).
+- If Webull can't be reached (for example, the login needs approving again), the
+  last positions are kept and the error is listed with the scan's errors.
+
+Try it first without saving anything:
+
+```bash
+python scripts/scan.py --webull-positions --no-state --show-fields
+```
+
+`--show-fields` prints the field names Webull's responses used (never values),
+which helps if a layout isn't recognised.
 
 ## 7. Check before buying
 
@@ -479,6 +522,41 @@ remembered.
 The dashboard and the scanner communicate only through `state/*.json`. Closing
 the dashboard doesn't stop the scanner.
 
+### Web dashboard
+
+Double-click **ETF Scanner (web)** (or run `python scripts/web_dashboard.py`). It
+opens `http://127.0.0.1:8765/` in your browser: a small server on this PC only,
+not reachable from other machines, that reads the same `state/` files.
+
+- **Top row:** account value (with today's change), open P&L, cash, bearish 4h
+  setups and signals. Account value and cash come from the Webull sync (section 6).
+- **Big chart:** the account value over time, or any ETF as candles (15m, 1h, 2h,
+  4h, 1D) with Bollinger Bands, volume and RSI 7/14, StochRSI and MACD panels, plus
+  what the scanner sees on them: pattern lines with their targets and breakout
+  markers, the long channel / wedge, the latest swing setup with its stop and
+  target, open daily gaps and a 4h setup's stop and target. Bollinger, Indicators
+  and Drawings switch each layer off. Wheel zooms, drag pans, double-click resets.
+  Click a chip or a card to switch ETF.
+- **Bearish 4h setups:** one card per setup with entry, stop, target, the inverse
+  fund, its size, and warnings when you hold the long fund or the ticker is weak.
+- **Watchlist:** every ETF, most active first, with a sparkline and which way each
+  timeframe leans.
+- **Right side:** your positions with P&L and whether the 4h chart is with or
+  against you, then the Alert feed (click an item for the full message).
+
+Above the cards, **Start**, **Pause / Resume**, **↻ Restart** and **Scan now** work
+like the desktop window's buttons, and a yellow bar says when the scanner is
+running older code than what's on disk. **ETFs to scan ▾** and **⚙ Settings**
+are the same choices as the desktop window (same files, so either window can
+change them). The right side also has a form to add positions by hand (× removes
+them; Webull ones can only be closed in Webull) and **Check before buying**.
+Signals that ended today are listed under the setups.
+
+The other tabs: **Back-test scorecard** (every rule, EDGE / WEAK EDGE / NO EDGE),
+**20 MA moves** (how far price came back to the 20 MA after each SIGNAL) and
+**Health** (process, Windows task, data source, Slack, Webull sync, last scan
+errors, and the end of the log). The page refreshes every 5 seconds. Another port: `--port 8766`.
+
 ## 11. Configuration
 
 Everything lives in [`.claude/skills/etf-signal-scanner/config.yaml`](.claude/skills/etf-signal-scanner/config.yaml),
@@ -551,6 +629,7 @@ The PC's back-tests are in the other `backtest_*.py` scripts:
 | `backtest_exits.py` | the daily method and its exits |
 | `backtest_outlook.py` | the morning outlook |
 | `backtest_filters.py`, `backtest_method.py` | filters, and your own MACD / Bollinger method |
+| `backtest_down_moves.py` | bearish filter variants on all 30 ETFs, in-sample vs out-of-sample (the 4h bearish setup) |
 
 They write `backtest_edges.json`, the table behind the EDGE / NO EDGE tags.
 `replay_check.py` confirms they have no look-ahead.
@@ -571,6 +650,14 @@ hours, trading the 3x funds, after costs):
 - Using the quick-short style rule for **longs** (SPXL, SOXL, TQQQ) was weaker than
   the existing long rules, so longs kept the original rules.
 - The **MACD-not-turning** split is in section 4.4.
+- **4h bearish setup** (`backtest_down_moves.py`, all 30 ETFs, daily 10 years and
+  hourly about 2 years, underlying prices, no costs): 3 of 4 bearish conditions on a
+  completed 4h candle that closed red or rejected the upper band fell within 2
+  days 61-63% of the time out of sample, vs 51% for random entries (about −0.8%
+  on the underlying on average). It worked on cyclicals and commodities (oil,
+  energy, banks, homebuilders, retail) and **lost on QQQ, SPY, IWM and tech/growth
+  ETFs**, which matches the finding above that shorting the index ETFs into
+  strength gets run over. Bearish setups on the daily chart showed no edge.
 
 Past results on three ETFs over about two years don't guarantee anything.
 Market regimes change.
@@ -589,6 +676,8 @@ Market regimes change.
     webull_source.py    Webull OpenAPI candles (login, batching, UTC times)
     alpaca_source.py    Alpaca candles (30-minute bars built into 1h-4h, feeds, keys)
     dashboard.py        Tk dashboard;  chart.py: candle chart window;  snapshot.py: Slack chart images
+    web_dashboard.py    browser dashboard (web/index.html), served on 127.0.0.1 only
+    dashboard_core.py   what both dashboards share: Settings, scorecard, check, positions, task
     pattern_alerts.py   pattern / setup / gap alerts  (patterns.py, setups.py, gaps.py, trendlines.py)
     edges.py            reads backtest_edges.json: EDGE / WEAK EDGE / NO EDGE
     daily_method.py     daily long method;  market_outlook.py: morning outlook;  ma_moves.py: 20 MA moves
@@ -612,6 +701,7 @@ All of these live under `.claude/skills/etf-signal-scanner/`:
 | `state/status.json` | stopped-for-the-day and data-failure flags, so each notice is posted once |
 | `state/dashboard.json` | heartbeat and last scan, for the dashboard |
 | `state/control.json` | pause, scan-now and ETF-list requests from the dashboard |
+| `state/account.json` | last Webull sync: account value, cash, and its history for the web chart |
 | `state/positions.json` / `position_alerts.json` | your positions, and which loss levels were already posted |
 | `slack_webhook_url.txt` | the webhook URL (secret) |
 | `webull_credentials.yaml` | Webull App Key and Secret (secret) |
@@ -654,8 +744,8 @@ The tests run offline: VIX and market data are stubbed.
 
 ## 17. Limitations
 
-- US market hours are hard-coded (Eastern Time). Exchange holidays aren't
-  detected: scans run and find nothing.
+- US market hours are hard-coded (Eastern Time). NYSE full-day holidays are
+  skipped by rule; early 1 PM closes and one-off closures aren't known.
 - Pre-market and after-hours volume is thin, so extended-hours readings are
   noisier.
 - Webull's API has no index data, so VIX always comes from Yahoo.
