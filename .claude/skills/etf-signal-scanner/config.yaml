@@ -8,7 +8,7 @@ interval_minutes: 15
 
 # Skip scans outside trading hours: Mon-Fri 04:00-20:00 ET with data.include_prepost,
 # otherwise 09:30-16:00 ET.
-# NYSE holidays are skipped too. Pass --force to scan anyway.
+# Pass --force to scan anyway. Exchange holidays are not detected.
 market_hours_only: true
 
 # Standalone --loop only: start each scan on an interval boundary (+ delay).
@@ -17,11 +17,32 @@ post_close_delay_seconds: 20
 
 # ---------------------------------------------------------------- data
 data:
-  source: yfinance       # yfinance (recommended) | yahoo (direct HTTP, often rate-limited) | csv
+  # webull = Webull OpenAPI (needs webull_credentials.yaml, an approved login and an
+  #          OpenAPI market-data subscription; uses Webull's own 1h/2h/4h/D candles)
+  # alpaca = Alpaca market data (needs an Alpaca API key: run scan.py --alpaca-keys;
+  #          1h/2h/3h/4h are built from its 30-minute bars, anchored like the others)
+  # yfinance | yahoo (direct HTTP, often rate-limited) | csv
+  source: webull
+  # If the scheduled source fails (Webull login needs approval, no Alpaca key, outage), scan with this
+  # instead and post a one-time Slack notice. Remove the line to skip the scan instead.
+  fallback_source: yfinance
+  # A different source for part of the day (Eastern time, from <= time < to); the
+  # rest of the day uses `source`. Here: Alpaca (IEX feed, free and real time) for
+  # pre-market and after-hours, Webull for 09:30-16:00. IEX only trades 08:00-17:00,
+  # so scans from 04:00-08:00 and 17:00-20:00 see no new candles. Remove the list
+  # to use `source` all day.
+  source_schedule:
+    - {from: "04:00", to: "09:30", source: alpaca}
+    - {from: "16:00", to: "20:00", source: alpaca}
+  webull_bars: 600       # candles requested per timeframe from Webull (max 1200)
+  # Alpaca feed: iex = free, real time, IEX exchange only (prices track the market,
+  # volume is a small share); delayed_sip = free, all exchanges, 15 min late;
+  # sip = all exchanges in real time (Alpaca's paid data plan).
+  alpaca_feed: iex
+  alpaca_history_days: {intraday: 120, daily: 730}   # calendar days downloaded per scan
   # Chart timeframes every ticker is evaluated on. When any of them triggers,
-  # the alert shows all of them. 1h / 2h / 3h / 4h are built from 15m bars
-  # anchored to 04:00 with include_prepost, else 2h / 3h / 4h come from 1h bars
-  # anchored to the 09:30 open. Also supported: 1m 2m 5m 15m 30m 1d.
+  # the alert shows all of them. 2h / 3h / 4h are built from 1h bars anchored
+  # to the 09:30 ET open. Also supported: 1m 2m 5m 15m 30m 1h 1d.
   timeframes: [1h, 2h, 4h, 1d]
   history_range: auto    # auto, or a range like 6mo / 1y / 2y (or {60m: 1y, 1d: 2y})
   # true = extended hours: intraday candles cover 04:00-20:00 ET (pre-market and
@@ -59,7 +80,14 @@ rules:
     enabled: true
     oversold: 30
     overbought: 70
-    require: all         # all = every RSI length must be extreme; any = at least one
+    # lead = RSI 7 past oversold/overbought, with RSI 14 at least leaning the
+    #        same way (below lean_oversold / above lean_overbought): RSI 7 turns
+    #        sooner and RSI 14 often doesn't reach 30 / 70 on the same move
+    # all  = every RSI length past it; any = at least one
+    # The long and quick-short rules (and their back-tests) use all.
+    require: all
+    lean_oversold: 40
+    lean_overbought: 60
 
   stochrsi:
     enabled: true
@@ -83,40 +111,41 @@ rules:
     # close = candle closes outside the band
     # cross = close moves from inside to outside the band on that bar
     mode: touch
+    # true = the band pierce is one of the conditions (4 in all).
+    # false = information only: alerts still show "pierced lower band (info)",
+    # but SIGNAL / WATCH count only RSI, StochRSI and MACD. If you set false, also
+    # set signal_min_conditions: 3 and watch_min_conditions: 2 below.
+    counts: true
 
   # How many enabled conditions must be met.
   signal_min_conditions: 4   # full confluence -> SIGNAL
   watch_min_conditions: 3    # near-miss -> WATCH (set higher than 4 to disable)
 
+  # Only count bearish setups while VIX is inside this range (0 = no limit).
+  # e.g. above: 16 -> bearish setups only when VIX > 16. VIX comes from Yahoo
+  # (^VIX); if it can't be fetched, bearish setups are skipped for that scan.
+  bearish_vix:
+    above: 0
+    below: 0
+
   # A trigger that disappears (e.g. a live bar moving back inside the band) is
   # remembered this long, so if it comes straight back it isn't alerted again.
   clear_after_minutes: 60
 
-# ---------------------------------------------------------------- backtested setups
-# Setups that beat random entries in scripts/backtest.py (Dec 2026 run, see
-# /backtest findings). Judged on regular-hours bars anchored at 09:30, once the
-# bar has CLOSED (the 4h bars close at 13:30 and 16:00 ET), exactly as tested.
-setups:
-  bear_4h:
-    enabled: true
-    timeframe: 4h
-    min_conditions: 3                        # of the 4 bearish conditions above
-    confirm_any: [red_candle, band_rejection]  # bar closed red, and/or wicked above the upper band and closed inside
-    # Trade plan, on the underlying (inverse funds move roughly leverage x this).
-    stop_pct: 3.0       # p75 adverse move in the backtest; tighter stops got hit often
-    target_pct: 1.6     # median best move within the holding period
-    hold_days: 2        # exit at the close of the 2nd trading day if neither is hit
-    # The setup lost money on these in the backtest; alerts still post, with a warning.
-    weak_tickers: [QQQ, XLK, XLY, XBI, GDX, GLD, INDA, IWM, SPY]
-    track_record: {win_rate: 0.62, random_win_rate: 0.51, avg_move: 0.0085, period: "4h backtest, Dec 2024-Dec 2026"}
-
-# Position sizing shown in alerts: the position is sized so that hitting the
-# stop loses risk_per_trade_pct of the account. account_value (USD) adds dollar
-# amounts; it will come from Webull once positions are connected.
-risk:
-  risk_per_trade_pct: 1.0
-  max_position_pct: 25
-  account_value: null
+# ---------------------------------------------------------------- quick-short alert (experimental)
+# A bearish setup across several charts at once, counting RSI / StochRSI / MACD
+# (the band is information): "short" = at least min_conditions of the 3 on at
+# least min_charts of the charts, judged on completed candles. Alerts only while
+# VIX <= vix_max (0 = any VIX). "Strong" (all 3 on min_charts charts) is not
+# alerted: in testing, that much overbought meant the rally kept going.
+# Backtest (SOXX/SPY/QQQ 2024-2026, inverse funds, +3% target / +1% after a day):
+# about +0.8% a trade with VIX <= 16; it lost money with VIX above 16.
+multi_timeframe_short:
+  enabled: true
+  timeframes: [1h, 2h, 3h]
+  min_conditions: 2
+  min_charts: 2
+  vix_max: 16
 
 # ---------------------------------------------------------------- Slack alerts
 # When a timeframe newly triggers at one of `levels`, the scan output includes
@@ -126,13 +155,161 @@ slack:
   enabled: true
   channel_id: C0CF5LJJTTP            # #etf-scanner, Ethereal Exchange workspace
   channel_name: "#etf-scanner"
-  levels: [SIGNAL]                   # add WATCH to also post new near-misses
-  # Bearish SIGNAL/WATCH alerts showed no edge in the backtest, so only the
-  # backtested bearish setup above is posted. true = post them as well.
-  post_bearish_signals: false
+  levels: [SIGNAL, WATCH]            # main-rule setups that are posted (WATCH = 3 of 4)
+  # Which main-rule setups post to Slack (the dashboard still shows them all), also
+  # changeable in the dashboard's Settings window. bull = longs in the leveraged
+  # funds, bear = the original short rules: shorts come from multi_timeframe_short
+  # (above) instead, which tested better.
+  alert_timeframes: [1h, 2h, 4h, 1d]
+  alert_directions: [bull]           # bull, bear
+  # Long alerts only when the last completed regular-hours 4h candle of the ETF
+  # leans the same way (the "check before buying" test); the alert shows it. In the
+  # back-test this filter is what made 1h / 2h / 4h longs worth taking.
+  long_requires_4h_lean: true
+  # Post "signal ended" when an alerted signal has been gone (below `levels`)
+  # for this many scans in a row on a timeframe. 2 = about 30 min, so a live
+  # candle dipping out for one scan doesn't post; 1 = on the first scan it's gone.
+  lost_messages: true
+  lost_after_scans: 2
   # Also post when the scanner stops for the day (first skipped scan after the
   # session ends) and when market data stops / resumes downloading.
   status_messages: true
+  # Post each new SIGNAL alert with a chart of the timeframe that triggered
+  # (candles + Bollinger Bands + volume, RSI, StochRSI and MACD, signal candle
+  # highlighted). Webhooks can't upload images, so this needs the app's bot
+  # token (xoxb-...) in slack_bot_token.txt (git-ignored) or SLACK_BOT_TOKEN;
+  # without it alerts are posted as text, as before.
+  charts: true
+  chart_bars: 90                     # candles shown in the chart
+
+# ---------------------------------------------------------------- heartbeat
+# The --loop scanner posts a short "still alive" message to a separate channel
+# when it starts, then every `every_minutes`, on the clock (:00 and :30 for 30), day and night, also
+# when paused or outside scan hours, so a silent channel means it's down.
+# Where it goes, first match wins: a #heartbeat webhook saved in
+# slack_heartbeat_webhook_url.txt (or SLACK_HEARTBEAT_WEBHOOK_URL); else the bot
+# token (slack_bot_token.txt, see slack.charts) posting to `channel_id`; else the
+# alert webhook asking for `channel_name` (a Slack app's webhook ignores that and
+# posts to its own channel, #etf-scanner).
+heartbeat:
+  enabled: true
+  every_minutes: 30
+  channel_id: C0CFQ06498R            # #heartbeat, Ethereal Exchange workspace
+  channel_name: "#heartbeat"
+
+# ---------------------------------------------------------------- daily long method
+# Daily setup -> 4h/1h-confirmed entry -> hold until the daily MACD turns back
+# (scripts/daily_method.py). Posts to slack.channel_id:
+#   "Daily long setup"   daily MACD about to cross up (or just crossed), RSI 7
+#                        crossed above RSI 14, StochRSI K crossed above D, and
+#                        RSI / StochRSI oversold in the last 3 days (finished daily candle)
+#   "Entry confirmed"    within confirm_days: a finished 4h candle with StochRSI K
+#                        crossing above D while 1h RSI 7 is above RSI 14
+#   "Consider taking profit"  (take_profit_note) daily K crosses below D after the
+#                        daily was overbought (RSI 7 >= 70 or StochRSI >= 80)
+#   "Exit"               daily MACD crosses back down; "Setup failed" if it never
+#                        crossed up within fail_days; time exit at max_days
+# Back-test (30 ETFs, Dec 2023 - Nov 2026, underlying, no costs): 83 trades, 45%
+# won, avg +1.77%, avg peak +6.6% (scripts/backtest_exits.py).
+daily_method:
+  enabled: true
+  confirm_days: 3
+  fail_days: 5
+  max_days: 40
+  take_profit_note: true
+  charts: true                       # daily chart with the setup, 4h chart with the entry (bot token)
+
+# ---------------------------------------------------------------- morning outlook
+# Separate from the scans: every weekday at `time` (ET) the --loop scanner posts
+# one message to slack.channel_id on the broad market. Pullback risk = how many
+# of four warning signs are on: trend (`trend_min`+ indexes below their 10-month
+# MA), VIX stress (above VIX3M, `vix_jump` x its 20-day average, or >= `vix_high`),
+# credit tightening (HYG/IEF) and the weekly bearish on every index.
+# 0-1 = LOW, 2 = ELEVATED, 3-4 = HIGH ("potential substantial pullback").
+# Picked from a 2013-2026 back-check (scripts/backtest_outlook.py); the monthly
+# overbought reading is shown but doesn't raise the risk (it didn't predict
+# drops). A monthly bottom confirmed by the weekly = bottom WATCH / STRONG.
+# Candles from Yahoo Finance. `scan.py --outlook` prints it now.
+outlook:
+  enabled: true
+  time: "08:00"                      # posted from this time; a later start still posts until 16:00
+  tickers: [SPY, QQQ, IWM, DIA]
+  rsi_overbought: 70                 # monthly RSI, same rule as rules.rsi:
+  rsi_oversold: 30
+  rsi_require: lead                  # RSI 7 past 30/70 with RSI 14 past 40/60 (or all / any)
+  rsi_lean_overbought: 60
+  rsi_lean_oversold: 40
+  stoch_high: 80                     # monthly StochRSI K and D
+  stoch_low: 20
+  weekly_confirm_min: 1              # weekly signals needed to count as confirmed
+  trend_min: 2                       # indexes below their 10-month MA for the trend sign
+  vix_high: 25                       # VIX at/above this = stress
+  vix_jump: 1.2                      # ... or this many times its 20-day average
+  vix: "^VIX"
+  vix3m: "^VIX3M"
+  credit: [HYG, IEF]
+  chart: true                        # attach a monthly chart when risk isn't LOW (needs the bot token)
+
+# ---------------------------------------------------------------- pattern alerts
+# Every chart pattern, setup and gap the pattern work built, posted when a
+# regular-hours candle closes (scripts/pattern_alerts.py), each flagged by the
+# back-tests (scripts/edges.py -> backtest_edges.json, rebuilt by every back-test):
+#   EDGE       beat its comparison in the back-test AND is clear of luck: 2+
+#              standard errors over 20+ separate events, counting alerts that
+#              fire close together as one. Its own message, with a chart (bot
+#              token). On the 2022-2026 back-test of the 30 ETFs only one thing
+#              passes: daily gaps down > 2% filling within 20 days.
+#   WEAK EDGE  beat its comparison, but the margin could still be luck. Its own
+#              message and chart too, tagged WEAK EDGE: 4h falling wedge and
+#              falling channel breakouts, the 2h inverse H&S breakout (2h is off
+#              below); weekly, over the next 3 weeks: a Friday close below or
+#              above a rising channel (up after) or in the bottom quarter of a
+#              falling channel (down after); weekly RSI 14 < 30 making the gap
+#              below less likely to be reached (only 9 separate events)
+#   NO EDGE  grouped by type in a single "no edge" message per scan
+# patterns: ranges, flags, pennants, triangles, wedges, double bottoms / tops,
+# channels, small channels (1h); setups: higher-low / lower-high retests, head & shoulders legs;
+# gaps: new daily gaps, plus the nearest unfilled gap as a target in each alert
+# and the weekly-RSI note on bearish ones; weekly: a Friday-close digest of each
+# ETF's weekly channel / wedge position. The daily long method also warns when a
+# bullish breakout came in the week before its setup / entry (those trades did
+# worse in every variant tested, though not by enough to rule out luck: WEAK).
+pattern_alerts:
+  enabled: true
+  timeframes: [1h, 4h, 1d]           # 1h: nothing had an edge (all NO EDGE); 2h works too
+                                     # (only the 2h inverse H&S breakout had even a weak edge)
+  directions: [bull, bear]           # bearish ones had no edge in the mostly rising 2022-2026 market
+  no_edge: false                     # true = also post the NO EDGE ones (a grey list each hour, and
+                                     # small-channel posts); they did no better than a random candle
+  no_edge_1h_at_close: true          # 1h no-edge lines: one message after the 16:00 candle, not one an hour
+  small_channels: [1h]               # timeframes that alert on small channels (a tight 5-15 candle pause
+                                     # after a sharp run, breaking either way); [] = off
+  small_channel_charts: true         # a small channel gets its own post with the chart even when NO EDGE
+  setups: true
+  gaps: true
+  weekly: true
+  charts: true
+  max_late_candles: 2                # after a gap in scanning, catch up at most this many candles
+
+# ---------------------------------------------------------------- 20 MA moves
+# After each new SIGNAL, follow the move back toward the 20-period MA (the
+# Bollinger middle band) on the timeframe that triggered: how much of the way
+# price gets (% of the distance), whether it reaches it and after how many
+# candles. Finished moves go to logs/ma_moves.csv; the dashboard shows the hit
+# rate, and `scan.py --ma-moves` prints it.
+ma_moves:
+  enabled: true
+  max_bars: 20          # give up ("missed") after this many candles without reaching the MA
+
+# ---------------------------------------------------------------- position loss alerts
+# Positions you add in the dashboard's "My positions" box (ticker + price paid)
+# are priced every scan, pre/after-hours included. When one is down
+# loss_alert_pct from what you paid, the scanner posts to Slack with the 4h-lean
+# check; then again every repeat_every_pct further (-20%, -30%...; 0 = once).
+# Nothing is sold automatically.
+positions:
+  loss_alert_pct: 10
+  repeat_every_pct: 10
 
 # ---------------------------------------------------------------- universe
 # underlying = what gets scanned.
