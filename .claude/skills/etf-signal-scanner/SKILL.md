@@ -213,6 +213,10 @@ edit `config.yaml` (it is commented) rather than the script. Useful knobs:
   Alert feed (every Slack post, from `state/alert_feed.jsonl`), Back-test scorecard and
   Health. A yellow bar says when the running scanner is older than the files on disk;
   its Restart button reloads it (the scanner only loads code and config.yaml at start).
+- **Web dashboard:** `scripts/web_dashboard.py` (shortcut "ETF Scanner (web)") serves
+  `web/index.html` on 127.0.0.1:8765: KPI row, big chart (account value or 1h closes,
+  from `rows[].spark` in dashboard.json), 4h setup cards with trade plans, watchlist,
+  positions and the Alert feed. Pause / Resume / Scan now write control.json.
 - **Splits:** a close-to-open gap within 5% of a whole split ratio rescales the earlier
   candles (`scan.adjust_splits`); any other jump over `data.max_bar_change` skips that
   timeframe with an error.

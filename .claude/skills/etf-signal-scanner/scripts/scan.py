@@ -1951,6 +1951,7 @@ def scan_once(cfg: dict, args) -> dict:
     scan = run_scan(cfg, only, now)
     apply_state(scan, cfg, use_state=not args.no_state, now=now)
     frames = scan.pop("_frames", {})
+    scan["sparks"] = spark_series(frames, scan.get("timeframes") or [])
     if not args.no_state:
         track_ma_moves(scan, cfg, frames, now)
     msgs = update_status(now, cfg, scan) if track else []
@@ -2438,6 +2439,7 @@ def entry_check_text(c: dict) -> list[str]:
 POSITIONS_FILE = SKILL_DIR / "state" / "positions.json"          # written by the dashboard
 POSITION_ALERTS_FILE = SKILL_DIR / "state" / "position_alerts.json"   # written by the scanner
 ACCOUNT_FILE = SKILL_DIR / "state" / "account.json"            # Webull account value + last sync
+ACCOUNT_HISTORY_KEEP = 2000                              # account values kept for the web dashboard chart
 
 
 def webull_account_settings(cfg: dict) -> dict:
@@ -2476,9 +2478,12 @@ def sync_webull_account(cfg: dict, now: dt.datetime, force: bool = False, show_f
     merged, summary = wa.merge_positions(existing, got["positions"], now)
     if write:
         write_json_atomic(POSITIONS_FILE, {"positions": merged})
+        history = [h for h in (state.get("history") or []) if isinstance(h, list) and len(h) == 2]
+        if got["account_value"] is not None:
+            history = (history + [[stamp, got["account_value"]]])[-ACCOUNT_HISTORY_KEEP:]
         write_json_atomic(ACCOUNT_FILE, {"synced_at": stamp, "account_value": got["account_value"], "cash": got["cash"],
                                          "account": f"...{got['account_id_suffix']}", "positions": len(got["positions"]),
-                                         "error": None})
+                                         "error": None, "history": history})
     return {**summary, "account_value": got["account_value"], "cash": got["cash"],
             "positions": got["positions"], "fields": got.get("fields")}
 
@@ -2766,6 +2771,26 @@ def selection_message(cfg: dict, selection: list[str] | None) -> str | None:
             "No alerts for the others.")
 
 
+SPARK_BARS = 120
+
+
+def spark_series(frames: dict, timeframes: list[str], bars: int = SPARK_BARS) -> dict:
+    """Recent closes per ticker for the web dashboard's charts: {ticker: {"tf", "t": [epoch s], "c": [...]}},
+    from the 1h frame when there is one (else the first timeframe scanned)."""
+    order = (["1h"] if "1h" in timeframes else []) + [tf for tf in timeframes if tf != "1h"]
+    out: dict[str, dict] = {}
+    for tf in order:
+        for (ticker, ftf), frame in frames.items():
+            if ftf != tf or ticker in out or frame is None or "close" not in getattr(frame, "columns", []):
+                continue
+            tail = frame["close"].dropna().iloc[-bars:]
+            if len(tail) < 2:
+                continue
+            out[ticker] = {"tf": tf, "t": [int(ts.timestamp()) for ts in tail.index],
+                           "c": [round(float(v), 4) for v in tail.values]}
+    return out
+
+
 def scan_summary(scan: dict, forced: bool = False) -> dict:
     """The parts of a scan the dashboard shows: per-ticker, per-timeframe
     level/lean, the alerts and the errors."""
@@ -2786,7 +2811,8 @@ def scan_summary(scan: dict, forced: bool = False) -> dict:
                      "trade_bull": [describe_etf(e) for e in r.get("trade_bull", [])],
                      "trade_bear": [describe_etf(e) for e in r.get("trade_bear", [])],
                      "timeframes": tfs, "alerts": alerts.get(r["ticker"], []),
-                     "quick_short": (r.get("mtf_short") or {}).get("tier")})
+                     "quick_short": (r.get("mtf_short") or {}).get("tier"),
+                     "spark": (scan.get("sparks") or {}).get(r["ticker"])})
     return {"scanned_at": scan["scanned_at"], "forced": forced, "timeframes": scan["timeframes"],
             "session": scan.get("session"), "tickers_scanned": scan["tickers_scanned"],
             "source": scan.get("source"), "requested_source": scan.get("requested_source"),
@@ -2798,6 +2824,9 @@ def scan_summary(scan: dict, forced: bool = False) -> dict:
                       "price": g["price"], "funds": [describe_etf(e) for e in g["trade"]]}
                      for g in scan.get("lost", [])],
             "posted": scan.get("posted", 0),
+            "setups": [{"ticker": i["ticker"], "name": i["name"], "new": i["new"], "bar": i["setup"]["bar"],
+                        "met": i["setup"]["met"], "confirmations": i["setup"]["confirmations"], "plan": i["plan"]}
+                       for i in scan.get("setups", [])],
             "errors": scan["errors"][:50], "error_count": len(scan["errors"]), "rows": rows}
 
 

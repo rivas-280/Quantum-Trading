@@ -522,6 +522,27 @@ remembered.
 The dashboard and the scanner communicate only through `state/*.json`. Closing
 the dashboard doesn't stop the scanner.
 
+### Web dashboard
+
+Double-click **ETF Scanner (web)** (or run `python scripts/web_dashboard.py`). It
+opens `http://127.0.0.1:8765/` in your browser: a small server on this PC only,
+not reachable from other machines, that reads the same `state/` files.
+
+- **Top row:** account value (with today's change), open P&L, cash, bearish 4h
+  setups and signals. Account value and cash come from the Webull sync (section 6).
+- **Big chart:** the account value over time, or any ETF's last 120 hourly closes.
+  Click a chip or a card to switch. A setup's chart shows its stop and target.
+- **Bearish 4h setups:** one card per setup with entry, stop, target, the inverse
+  fund, its size, and warnings when you hold the long fund or the ticker is weak.
+- **Watchlist:** every ETF, most active first, with a sparkline and which way each
+  timeframe leans.
+- **Right side:** your positions with P&L and whether the 4h chart is with or
+  against you, then the Alert feed (click an item for the full message).
+
+**Pause / Resume** and **Scan now** work like the desktop window's buttons. The
+page refreshes every 5 seconds. Settings, the ETF picker, the back-test
+scorecard and Health stay in the desktop window. Another port: `--port 8766`.
+
 ## 11. Configuration
 
 Everything lives in [`.claude/skills/etf-signal-scanner/config.yaml`](.claude/skills/etf-signal-scanner/config.yaml),
@@ -641,6 +662,7 @@ Market regimes change.
     webull_source.py    Webull OpenAPI candles (login, batching, UTC times)
     alpaca_source.py    Alpaca candles (30-minute bars built into 1h-4h, feeds, keys)
     dashboard.py        Tk dashboard;  chart.py: candle chart window;  snapshot.py: Slack chart images
+    web_dashboard.py    browser dashboard (web/index.html), served on 127.0.0.1 only
     pattern_alerts.py   pattern / setup / gap alerts  (patterns.py, setups.py, gaps.py, trendlines.py)
     edges.py            reads backtest_edges.json: EDGE / WEAK EDGE / NO EDGE
     daily_method.py     daily long method;  market_outlook.py: morning outlook;  ma_moves.py: 20 MA moves
@@ -664,6 +686,7 @@ All of these live under `.claude/skills/etf-signal-scanner/`:
 | `state/status.json` | stopped-for-the-day and data-failure flags, so each notice is posted once |
 | `state/dashboard.json` | heartbeat and last scan, for the dashboard |
 | `state/control.json` | pause, scan-now and ETF-list requests from the dashboard |
+| `state/account.json` | last Webull sync: account value, cash, and its history for the web chart |
 | `state/positions.json` / `position_alerts.json` | your positions, and which loss levels were already posted |
 | `slack_webhook_url.txt` | the webhook URL (secret) |
 | `webull_credentials.yaml` | Webull App Key and Secret (secret) |

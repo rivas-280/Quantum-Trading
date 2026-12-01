@@ -30,9 +30,14 @@ if ($stray.Count) {
     $stray | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
     Write-Host "Stopped $($stray.Count) scanner process(es)."
 }
+# the web dashboard's little server, if it is open
+Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine -like "*web_dashboard.py*" } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
 foreach ($dir in @([Environment]::GetFolderPath("Desktop"), [Environment]::GetFolderPath("Programs"))) {
-    $lnk = Join-Path $dir "ETF Scanner.lnk"
-    if (Test-Path $lnk) { Remove-Item $lnk -Force; Write-Host "Removed shortcut $lnk" }
+    foreach ($name in @("ETF Scanner.lnk", "ETF Scanner (web).lnk")) {
+        $lnk = Join-Path $dir $name
+        if (Test-Path $lnk) { Remove-Item $lnk -Force; Write-Host "Removed shortcut $lnk" }
+    }
 }
 # The scanner was killed rather than closed, so post its stop message for it.
 if (Test-Path $Py) { & $Py $Script --announce stop }

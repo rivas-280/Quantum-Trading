@@ -80,6 +80,8 @@ def test_sync_writes_positions_and_account_value_and_respects_interval(files, mo
     assert scan.sync_webull_account(cfg, NOW + dt.timedelta(minutes=5)) is None          # not due yet
     assert scan.sync_webull_account(cfg, NOW + dt.timedelta(minutes=16)) is not None
     assert len(calls) == 2
+    history = json.loads((files / "account.json").read_text())["history"]
+    assert [v for _, v in history] == [25000.0, 25000.0]                       # for the web dashboard chart
     assert scan.account_value({"risk": {"account_value": 1000}}) == 1000.0               # config wins
 
 

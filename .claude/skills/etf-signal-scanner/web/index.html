@@ -1,0 +1,437 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ETF Scanner</title>
+<style>
+  :root {
+    --bg: #0b0a10; --panel: #15131d; --panel2: #1b1826; --line: #272335; --grid: #221f2e;
+    --text: #eeebf7; --muted: #918ca6; --faint: #5f5a73;
+    --accent: #ff8a3d; --accent-soft: rgba(255,138,61,.16); --purple: #8b6cf6;
+    --good: #3fb97a; --bad: #f2555a; --warn: #e3b341;
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--bg); }
+  body { margin: 0; background: radial-gradient(1200px 600px at 70% -200px, #24183d 0%, var(--bg) 60%) no-repeat var(--bg); min-height: 100vh;
+         color: var(--text); font: 14px/1.45 "Segoe UI", system-ui, -apple-system, sans-serif; }
+  .wrap { max-width: 1480px; margin: 0 auto; padding: 20px 24px 40px; }
+  header { display: flex; align-items: center; gap: 16px; margin-bottom: 20px; flex-wrap: wrap; }
+  .logo { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 18px; letter-spacing: .2px; }
+  .logo i { width: 28px; height: 28px; border-radius: 8px; background: linear-gradient(135deg, var(--accent), var(--purple)); display: inline-block; }
+  .pill { display: inline-flex; align-items: center; gap: 7px; padding: 5px 12px; border-radius: 99px; background: var(--panel2);
+          border: 1px solid var(--line); font-size: 13px; color: var(--muted); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--faint); }
+  .pill.running .dot, .pill.scanning .dot { background: var(--good); box-shadow: 0 0 8px var(--good); }
+  .pill.paused .dot { background: var(--warn); }
+  .pill.stopped .dot { background: var(--bad); }
+  .pill b { color: var(--text); font-weight: 600; }
+  .spacer { flex: 1; }
+  button { font: inherit; color: var(--text); background: var(--panel2); border: 1px solid var(--line); border-radius: 10px;
+           padding: 8px 16px; cursor: pointer; }
+  button:hover { border-color: #3a3450; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #1a0f05; font-weight: 600; }
+  button.primary:hover { filter: brightness(1.08); }
+  button:disabled { opacity: .5; cursor: default; }
+
+  .kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px; margin-bottom: 16px; }
+  .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 16px 18px; min-height: 96px; }
+  .kpi .cap { color: var(--muted); font-size: 12.5px; display: flex; justify-content: space-between; }
+  .kpi .val { font-size: 26px; font-weight: 650; margin-top: 6px; font-variant-numeric: tabular-nums; letter-spacing: -.3px; }
+  .kpi .sub { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+  .up { color: var(--good); } .down { color: var(--bad); }
+
+  .layout { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 16px; align-items: start; }
+  .card { background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 18px 20px; }
+  .card h2 { margin: 0; font-size: 15px; font-weight: 600; }
+  .card .head { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
+  .muted { color: var(--muted); } .small { font-size: 12.5px; }
+
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; }
+  .chip { padding: 4px 11px; border-radius: 99px; border: 1px solid var(--line); background: transparent; color: var(--muted); font-size: 12.5px; }
+  .chip.on { background: var(--accent-soft); color: var(--accent); border-color: rgba(255,138,61,.45); }
+  .bigval { font-size: 30px; font-weight: 650; font-variant-numeric: tabular-nums; }
+  #chart { position: relative; height: 320px; margin-top: 4px; }
+  #chart svg { width: 100%; height: 100%; display: block; overflow: visible; }
+  .tip { position: absolute; pointer-events: none; background: #0f0d16; border: 1px solid var(--line); border-radius: 10px;
+         padding: 7px 10px; font-size: 12.5px; white-space: nowrap; display: none; box-shadow: 0 6px 20px rgba(0,0,0,.4); }
+  .tip b { display: block; font-size: 14px; }
+
+  .section-title { display: flex; align-items: baseline; gap: 10px; margin: 22px 2px 10px; }
+  .section-title h2 { margin: 0; font-size: 16px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 14px; }
+  .tcard { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 14px 16px; cursor: pointer; transition: border-color .15s; }
+  .tcard:hover, .tcard.sel { border-color: rgba(255,138,61,.55); }
+  .tcard .top { display: flex; align-items: center; gap: 10px; }
+  .avatar { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; font-weight: 700; font-size: 10px; letter-spacing: -.2px;
+            background: var(--panel2); border: 1px solid var(--line); color: var(--muted); flex: none; }
+  .tcard .name { min-width: 0; }
+  .tcard .name b { display: block; font-size: 15px; }
+  .tcard .name span { display: block; color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .badge { margin-left: auto; font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 7px; white-space: nowrap; }
+  .b-bear { background: rgba(242,85,90,.14); color: #ff8d90; }
+  .b-bull { background: rgba(63,185,122,.14); color: #6fdca2; }
+  .b-neutral { background: var(--panel2); color: var(--muted); }
+  .spark { height: 54px; margin: 10px 0 8px; }
+  .spark svg { width: 100%; height: 100%; display: block; }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  .stats div { font-size: 12px; color: var(--muted); }
+  .stats b { display: block; color: var(--text); font-size: 13.5px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .plan { margin-top: 10px; padding-top: 10px; border-top: 1px dashed var(--line); font-size: 12.5px; color: var(--muted); }
+  .plan b { color: var(--text); font-weight: 600; }
+  .warnline { color: var(--warn); margin-top: 6px; font-size: 12.5px; }
+  .tfs { display: flex; gap: 4px; margin-top: 8px; }
+  .tf { flex: 1; text-align: center; font-size: 11px; padding: 3px 0; border-radius: 6px; background: var(--panel2); color: var(--faint); }
+  .tf.upside { color: #6fdca2; } .tf.downside { color: #ff8d90; }
+  .tf.sig { outline: 1px solid currentColor; }
+
+  .side .card + .card { margin-top: 16px; }
+  .pos { display: grid; grid-template-columns: auto 1fr auto; gap: 4px 10px; align-items: center; padding: 11px 0; border-top: 1px solid var(--grid); }
+  .pos:first-of-type { border-top: 0; }
+  .pos .r { text-align: right; font-variant-numeric: tabular-nums; }
+  .pos .r b { display: block; }
+  .acct { background: linear-gradient(135deg, rgba(255,138,61,.12), rgba(139,108,246,.12)); border: 1px solid var(--line);
+          border-radius: 14px; padding: 14px 16px; margin-bottom: 12px; }
+  .acct .bigval { font-size: 26px; }
+  .row2 { display: flex; justify-content: space-between; font-size: 12.5px; color: var(--muted); margin-top: 4px; }
+  .feed { max-height: 520px; overflow: auto; margin: 0 -6px; }
+  .fitem { padding: 9px 6px; border-top: 1px solid var(--grid); cursor: pointer; }
+  .fitem:first-child { border-top: 0; }
+  .fitem .k { font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; }
+  .fitem .h { font-size: 13px; margin-top: 2px; }
+  .fitem pre { white-space: pre-wrap; font: 12px/1.45 inherit; color: var(--muted); margin: 6px 0 0; display: none; }
+  .fitem.open pre { display: block; }
+  .empty { color: var(--faint); font-size: 13px; padding: 10px 0; }
+  .note { color: var(--muted); font-size: 12.5px; margin-top: 8px; }
+  .err { color: #ff8d90; }
+  @media (max-width: 1150px) { .layout { grid-template-columns: 1fr; } .kpis { grid-template-columns: repeat(2, 1fr); } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="logo"><i></i>ETF Scanner</div>
+    <span class="pill" id="status"><span class="dot"></span><b id="statusText">Connecting…</b><span id="statusSub"></span></span>
+    <span class="spacer"></span>
+    <span class="muted small" id="updated"></span>
+    <button id="btnPause">Pause</button>
+    <button id="btnScan" class="primary">Scan now</button>
+  </header>
+
+  <section class="kpis" id="kpis"></section>
+
+  <div class="layout">
+    <main>
+      <div class="card">
+        <div class="head">
+          <div>
+            <div class="muted small" id="chartCap">Account value</div>
+            <div class="bigval" id="chartVal">—</div>
+            <div class="small" id="chartSub"></div>
+          </div>
+          <span class="spacer"></span>
+          <div class="chips" id="chartChips"></div>
+        </div>
+        <div id="chart"><div class="tip" id="tip"></div></div>
+      </div>
+
+      <div class="section-title"><h2>Bearish 4h setups</h2><span class="muted small">backtested: about 62% of these fell over 2 days vs 51% at random</span></div>
+      <div class="grid" id="setups"></div>
+
+      <div class="section-title"><h2>Watchlist</h2><span class="muted small" id="watchNote"></span></div>
+      <div class="grid" id="watch"></div>
+    </main>
+
+    <aside class="side">
+      <div class="card">
+        <div class="head"><h2>My positions</h2><span class="spacer"></span><span class="muted small" id="posNote"></span></div>
+        <div class="acct" id="acct"></div>
+        <div id="positions"></div>
+      </div>
+      <div class="card">
+        <div class="head"><h2>Alert feed</h2><span class="spacer"></span><span class="muted small">what went to Slack</span></div>
+        <div class="feed" id="feed"></div>
+      </div>
+    </aside>
+  </div>
+</div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const money = (v, d = 2) => v == null ? "—" : (v < 0 ? "−$" : "$") + Math.abs(v).toLocaleString(undefined, {minimumFractionDigits: d, maximumFractionDigits: d});
+const signed = (v, d = 0) => v == null ? "—" : (v >= 0 ? "+" : "−") + "$" + Math.abs(v).toLocaleString(undefined, {minimumFractionDigits: d, maximumFractionDigits: d});
+const pct = (v, d = 1) => v == null ? "—" : (v >= 0 ? "+" : "−") + Math.abs(v).toFixed(d) + "%";
+const cls = v => v == null ? "" : v >= 0 ? "up" : "down";
+const ET = {timeZone: "America/New_York"};
+function when(s, withDay) {
+  if (!s) return "never";
+  const t = new Date(s);
+  const today = new Date().toLocaleDateString("en-US", ET) === t.toLocaleDateString("en-US", ET);
+  const time = t.toLocaleTimeString("en-US", {...ET, hour: "numeric", minute: "2-digit"});
+  return (today && !withDay) ? time + " ET" : t.toLocaleDateString("en-US", {...ET, weekday: "short", month: "short", day: "numeric"}) + " " + time + " ET";
+}
+function ago(s) {
+  if (!s) return "";
+  const m = Math.round((Date.now() - new Date(s)) / 60000);
+  return m < 1 ? "just now" : m < 60 ? m + " min ago" : m < 1440 ? Math.floor(m / 60) + " h ago" : Math.floor(m / 1440) + " d ago";
+}
+
+let S = null, chartKey = null, chartPinned = false;
+
+// ---------------------------------------------------------------- charts
+function linePath(xs, ys) { return xs.map((x, i) => (i ? "L" : "M") + x.toFixed(1) + "," + ys[i].toFixed(1)).join(""); }
+
+function sparkSVG(values, color) {
+  if (!values || values.length < 2) return '<div class="empty">no chart data yet</div>';
+  const w = 240, h = 54, lo = Math.min(...values), hi = Math.max(...values), span = (hi - lo) || 1;
+  const xs = values.map((_, i) => i / (values.length - 1) * w), ys = values.map(v => h - 3 - (v - lo) / span * (h - 6));
+  const id = "g" + Math.random().toString(36).slice(2, 8);
+  return `<svg viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">
+    <defs><linearGradient id="${id}" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="${color}" stop-opacity=".28"/><stop offset="1" stop-color="${color}" stop-opacity="0"/></linearGradient></defs>
+    <path d="${linePath(xs, ys)}L${w},${h}L0,${h}Z" fill="url(#${id})"/>
+    <path d="${linePath(xs, ys)}" fill="none" stroke="${color}" stroke-width="1.6" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg>`;
+}
+
+function niceTicks(lo, hi, n = 4) {
+  const raw = (hi - lo) / n || 1, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => s >= raw);
+  const out = []; for (let v = Math.ceil(lo / step) * step; v <= hi + 1e-9; v += step) out.push(v);
+  return out;
+}
+
+function drawBig(points, fmt, levels) {
+  // points: [[epoch ms, value]]; levels: [{v, label, color}] drawn as dashed lines
+  const box = $("chart"), tip = $("tip");
+  box.querySelectorAll("svg, .empty").forEach(e => e.remove());
+  if (!points || points.length < 2) {
+    box.insertAdjacentHTML("afterbegin", '<div class="empty" style="padding:120px 0;text-align:center">No history yet. It fills in as the scanner runs.</div>');
+    return;
+  }
+  const W = box.clientWidth, H = box.clientHeight, L = 8, R = 64, T = 10, B = 26;
+  const vals = points.map(p => p[1]).concat((levels || []).map(l => l.v));
+  let lo = Math.min(...vals), hi = Math.max(...vals); const pad = (hi - lo) * .08 || hi * .01 || 1; lo -= pad; hi += pad;
+  const x = i => L + i / (points.length - 1) * (W - L - R);      // by bar index: no overnight gaps
+  const y = v => T + (1 - (v - lo) / (hi - lo)) * (H - T - B);
+  const xs = points.map((_, i) => x(i)), ys = points.map(p => y(p[1]));
+  let g = "";
+  for (const t of niceTicks(lo, hi)) g += `<line x1="${L}" x2="${W - R}" y1="${y(t)}" y2="${y(t)}" stroke="var(--grid)"/><text x="${W - R + 8}" y="${y(t) + 4}" fill="var(--faint)" font-size="11">${esc(fmt(t))}</text>`;
+  const n = points.length, step = Math.max(1, Math.round(n / 6));
+  for (let i = 0; i < n; i += step) {
+    const d = new Date(points[i][0]);
+    g += `<text x="${x(i)}" y="${H - 6}" fill="var(--faint)" font-size="11" text-anchor="${i ? "middle" : "start"}">${d.toLocaleDateString("en-US", {...ET, month: "short", day: "numeric"})}</text>`;
+  }
+  for (const l of levels || []) g += `<line x1="${L}" x2="${W - R}" y1="${y(l.v)}" y2="${y(l.v)}" stroke="${l.color}" stroke-dasharray="4 4" stroke-width="1"/>
+      <text x="${W - R - 4}" y="${y(l.v) - 5}" fill="var(--muted)" font-size="11" text-anchor="end" stroke="var(--panel)" stroke-width="4" paint-order="stroke">${esc(l.label)} ${esc(fmt(l.v))}</text>`;
+  const svg = `<svg viewBox="0 0 ${W} ${H}" role="img" aria-label="line chart">
+    <defs><linearGradient id="bigfill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--accent)" stop-opacity=".30"/><stop offset="1" stop-color="var(--accent)" stop-opacity="0"/></linearGradient></defs>
+    ${g}<path d="${linePath(xs, ys)}L${xs[n - 1]},${H - B}L${xs[0]},${H - B}Z" fill="url(#bigfill)"/>
+    <path d="${linePath(xs, ys)}" fill="none" stroke="var(--accent)" stroke-width="2" stroke-linejoin="round"/>
+    <line id="xh" y1="${T}" y2="${H - B}" stroke="var(--muted)" stroke-dasharray="3 3" visibility="hidden"/>
+    <circle id="xd" r="5" fill="var(--accent)" stroke="var(--panel)" stroke-width="2" visibility="hidden"/>
+    <circle cx="${xs[n - 1]}" cy="${ys[n - 1]}" r="4.5" fill="var(--accent)" stroke="var(--panel)" stroke-width="2"/>
+    <rect x="0" y="0" width="${W}" height="${H}" fill="transparent" id="hit"/></svg>`;
+  box.insertAdjacentHTML("afterbegin", svg);
+  const hit = $("hit"), xh = $("xh"), xd = $("xd");
+  hit.addEventListener("mousemove", ev => {
+    const r = box.getBoundingClientRect(), mx = ev.clientX - r.left;
+    const i = Math.max(0, Math.min(n - 1, Math.round((mx - L) / (W - L - R) * (n - 1))));
+    xh.setAttribute("x1", xs[i]); xh.setAttribute("x2", xs[i]); xh.setAttribute("visibility", "visible");
+    xd.setAttribute("cx", xs[i]); xd.setAttribute("cy", ys[i]); xd.setAttribute("visibility", "visible");
+    tip.innerHTML = `<b>${esc(fmt(points[i][1]))}</b><span class="muted">${esc(when(new Date(points[i][0]).toISOString(), true))}</span>`;
+    tip.style.display = "block";
+    tip.style.left = Math.min(xs[i] + 12, W - tip.offsetWidth - 4) + "px"; tip.style.top = Math.max(0, ys[i] - 54) + "px";
+  });
+  hit.addEventListener("mouseleave", () => { tip.style.display = "none"; xh.setAttribute("visibility", "hidden"); xd.setAttribute("visibility", "hidden"); });
+}
+
+// ---------------------------------------------------------------- pieces
+function rowFor(t) { return (S.rows || []).find(r => r.ticker === t); }
+function setupFor(t) { return (S.setups || []).find(s => s.ticker === t); }
+
+function chartOptions() {
+  const opts = [];
+  if ((S.account.history || []).length >= 2) opts.push("ACCOUNT");
+  for (const s of S.setups || []) if (!opts.includes(s.ticker)) opts.push(s.ticker);
+  for (const p of S.positions || []) { const r = rowFor(p.ticker); if (r && r.spark && !opts.includes(p.ticker)) opts.push(p.ticker); }
+  for (const r of interesting()) if (opts.length < 8 && r.spark && !opts.includes(r.ticker)) opts.push(r.ticker);
+  return opts;
+}
+
+function renderChart() {
+  const opts = chartOptions();
+  if (!chartPinned || !opts.includes(chartKey)) chartKey = opts[0] || null;
+  $("chartChips").innerHTML = opts.map(k => `<button class="chip ${k === chartKey ? "on" : ""}" data-k="${esc(k)}">${k === "ACCOUNT" ? "Account" : esc(k)}</button>`).join("");
+  if (!chartKey) { $("chartCap").textContent = "Chart"; $("chartVal").textContent = "—"; $("chartSub").textContent = ""; drawBig(null); return; }
+  if (chartKey === "ACCOUNT") {
+    const h = S.account.history.map(([t, v]) => [new Date(t).getTime(), v]);
+    $("chartCap").textContent = "Account value (Webull)";
+    $("chartVal").textContent = money(S.kpis.account_value);
+    const first = h[0][1], last = h[h.length - 1][1];
+    $("chartSub").innerHTML = `<span class="${cls(last - first)}">${pct((last / first - 1) * 100)}</span> <span class="muted">since ${esc(when(new Date(h[0][0]).toISOString(), true))}</span>`;
+    drawBig(h, v => money(v, 0));
+    return;
+  }
+  const r = rowFor(chartKey), sp = r && r.spark, st = setupFor(chartKey);
+  const pts = sp ? sp.t.map((t, i) => [t * 1000, sp.c[i]]) : null;
+  $("chartCap").textContent = `${chartKey} · ${r ? r.name : ""} · ${sp ? sp.tf + " closes" : ""}`;
+  $("chartVal").textContent = money(r ? r.price : null);
+  const chg = sp && sp.c.length > 1 ? (sp.c[sp.c.length - 1] / sp.c[0] - 1) * 100 : null;
+  $("chartSub").innerHTML = chg == null ? "" : `<span class="${cls(chg)}">${pct(chg)}</span> <span class="muted">over the last ${sp.c.length} ${esc(sp.tf)} candles</span>`;
+  const levels = st ? [{v: st.plan.stop, label: "stop", color: "var(--bad)"}, {v: st.plan.target, label: "target", color: "var(--good)"}] : [];
+  drawBig(pts, v => "$" + v.toFixed(2), levels);
+}
+
+function leanBadge(r) {
+  const order = (S.scan.timeframes || Object.keys(r.timeframes || {}));
+  for (const a of r.alerts || []) return `<span class="badge ${a.direction === "bull" ? "b-bull" : "b-bear"}">${a.direction === "bull" ? "▲" : "▼"} ${esc(a.level)}</span>`;
+  const t4 = (r.timeframes || {})["4h"] || (r.timeframes || {})[order[0]];
+  if (!t4) return "";
+  if (t4.lean === "upside") return `<span class="badge b-bull">▲ leans up</span>`;
+  if (t4.lean === "downside") return `<span class="badge b-bear">▼ leans down</span>`;
+  return `<span class="badge b-neutral">● neutral</span>`;
+}
+
+function tfStrip(r) {
+  const order = S.scan.timeframes || Object.keys(r.timeframes || {});
+  return `<div class="tfs">` + order.map(tf => {
+    const t = (r.timeframes || {})[tf]; if (!t) return "";
+    const sig = (t.bull === "SIGNAL" || t.bear === "SIGNAL" || t.bull === "WATCH" || t.bear === "WATCH") ? " sig" : "";
+    const mark = t.lean === "upside" ? "▲" : t.lean === "downside" ? "▼" : "·";
+    return `<span class="tf ${esc(t.lean)}${sig}" title="${esc(tf)}: bullish ${t.bull_met}/4, bearish ${t.bear_met}/4">${esc(tf)} ${mark}</span>`;
+  }).join("") + `</div>`;
+}
+
+function interesting() {
+  const score = r => (r.alerts || []).length * 10 + (setupFor(r.ticker) ? 20 : 0)
+    + Math.max(...Object.values(r.timeframes || {}).map(t => Math.max(t.bull_met || 0, t.bear_met || 0)), 0);
+  return [...(S.rows || [])].sort((a, b) => score(b) - score(a));
+}
+
+function changeOf(r) { const c = r.spark && r.spark.c; return c && c.length > 1 ? (c[c.length - 1] / c[0] - 1) * 100 : null; }
+
+function setupCard(s) {
+  const r = rowFor(s.ticker) || {}, p = s.plan, lead = (p.legs || [])[0];
+  const conf = (s.confirmations || []).map(c => c === "red_candle" ? "red candle" : "upper-band rejection").join(" + ");
+  let plan = `<div class="plan">`;
+  plan += lead ? `Short via <b>${esc(lead.ticker)}</b> (${lead.leverage}x inverse): about <b>${(lead.position_pct * 100).toFixed(0)}%</b> of the account${lead.position_usd ? " (" + money(lead.position_usd, 0) + ")" : ""}, its stop ≈ ${(lead.stop_loss_pct * 100).toFixed(0)}%, target ≈ +${(lead.target_gain_pct * 100).toFixed(1)}%. Hold up to ${esc(p.hold_days)} days.`
+                : `No inverse fund listed for ${esc(s.ticker)}.`;
+  if (p.weak) plan += `<div class="warnline">⚠ Weak spot: this setup hasn't worked on ${esc(s.ticker)} in the backtest.</div>`;
+  if ((p.holding_long || []).length) plan += `<div class="warnline">⚠ You hold ${esc(p.holding_long.join(", "))} (long ${esc(s.ticker)}).</div>`;
+  if ((p.holding_short || []).length) plan += `<div class="warnline">You already hold ${esc(p.holding_short.join(", "))}.</div>`;
+  plan += `</div>`;
+  return `<div class="tcard ${chartKey === s.ticker ? "sel" : ""}" data-k="${esc(s.ticker)}">
+    <div class="top"><span class="avatar">${esc(s.ticker.slice(0, 4))}</span><div class="name"><b>${esc(s.ticker)}</b><span>${esc(s.name)}</span></div>
+      <span class="badge b-bear">▼ ${s.new ? "NEW " : ""}4h setup ${s.met}/4</span></div>
+    <div class="spark">${sparkSVG(r.spark && r.spark.c, "var(--bad)")}</div>
+    <div class="stats"><div>Entry<b>$${p.entry.toFixed(2)}</b></div><div>Stop<b>$${p.stop.toFixed(2)}</b></div><div>Target<b>$${p.target.toFixed(2)}</b></div></div>
+    <div class="note small">${esc(conf)} · ${esc(when(s.bar))} candle</div>${plan}</div>`;
+}
+
+function watchCard(r) {
+  const chg = changeOf(r), funds = (r.alerts || [])[0] ? r.alerts[0].funds : null;
+  const color = chg == null ? "var(--muted)" : chg >= 0 ? "var(--good)" : "var(--bad)";
+  return `<div class="tcard ${chartKey === r.ticker ? "sel" : ""}" data-k="${esc(r.ticker)}">
+    <div class="top"><span class="avatar">${esc(r.ticker.slice(0, 4))}</span><div class="name"><b>${esc(r.ticker)}</b><span>${esc(r.name)}</span></div>${leanBadge(r)}</div>
+    <div class="spark">${sparkSVG(r.spark && r.spark.c, color)}</div>
+    <div class="stats"><div>Price<b>${money(r.price)}</b></div><div>${r.spark ? esc(r.spark.c.length + " × " + r.spark.tf) : "Change"}<b class="${cls(chg)}">${pct(chg)}</b></div>
+      <div>Bull funds<b>${esc(((r.trade_bull || [])[0] || "—").split(" ")[0])}</b></div></div>
+    ${tfStrip(r)}${funds ? `<div class="note small">Look at: ${esc(funds.join(", "))}</div>` : ""}</div>`;
+}
+
+function renderKpis() {
+  const k = S.kpis, a = S.account;
+  const tiles = [
+    ["Account value", k.account_value == null ? "—" : money(k.account_value, 0),
+      k.account_value == null ? (a.error ? `<span class="err">Webull: ${esc(a.error.slice(0, 60))}</span>` : "Webull sync is off") :
+      (k.day_change_pct != null ? `<span class="${cls(k.day_change_pct)}">${pct(k.day_change_pct, 2)}</span> today` : `synced ${esc(ago(a.synced_at))}`)],
+    ["Open P&L", `<span class="${cls(k.open_pnl)}">${signed(k.open_pnl)}</span>`, `${k.positions} position${k.positions === 1 ? "" : "s"} · ${money(k.invested, 0)} invested`],
+    ["Cash", money(k.cash, 0), k.cash != null && k.account_value ? `${(k.cash / k.account_value * 100).toFixed(0)}% of the account` : "from Webull"],
+    ["Bearish 4h setups", String(k.setups), k.setups ? "trade plans below" : "none on the last 4h candle"],
+    ["Signals", `${k.signals} <span class="muted" style="font-size:15px">/ ${k.watches} watch</span>`, `${k.tickers} ETFs scanned`],
+  ];
+  $("kpis").innerHTML = tiles.map(([c, v, s]) => `<div class="kpi"><div class="cap">${c}</div><div class="val">${v}</div><div class="sub">${s}</div></div>`).join("");
+}
+
+function renderPositions() {
+  const a = S.account, k = S.kpis;
+  $("acct").innerHTML = `<div class="muted small">Account value</div><div class="bigval">${money(k.account_value, 0)}</div>
+    <div class="row2"><span>Cash ${money(k.cash, 0)}</span><span>${a.synced_at ? "Webull synced " + esc(ago(a.synced_at)) : "Webull sync off"}</span></div>
+    ${a.error ? `<div class="note err">${esc(a.error)}</div>` : ""}`;
+  const ps = S.positions || [];
+  $("posNote").textContent = S.positions_checked ? "priced " + ago(S.positions_checked) : "";
+  if (!ps.length) { $("positions").innerHTML = `<div class="empty">No positions. They come from Webull when the sync is on, or add them in the desktop window.</div>`; return; }
+  $("positions").innerHTML = ps.map(p => {
+    const lean = {with: "chart with you", against: "chart against you", neutral: "chart neutral"}[p.lean] || "";
+    return `<div class="pos"><span class="avatar">${esc(p.ticker.slice(0, 4))}</span>
+      <div><b>${esc(p.ticker)}</b> <span class="muted small">${p.shares ? esc(p.shares) + " sh @ " : "@ "}$${Number(p.entry).toFixed(2)}${p.source === "webull" ? " · Webull" : ""}</span>
+        <div class="small ${p.lean === "against" ? "down" : "muted"}">${esc(lean)}${p.alerted ? " · alerted at −" + esc(p.alerted) + "%" : ""}${p.error ? '<span class="err">price unavailable</span>' : ""}</div></div>
+      <div class="r"><b>${money(p.price)}</b><span class="small ${cls(p.change_pct)}">${pct(p.change_pct)}${p.pnl != null ? " · " + signed(p.pnl) : ""}</span></div></div>`;
+  }).join("");
+}
+
+function renderFeed() {
+  const f = S.feed || [];
+  $("feed").innerHTML = f.length ? f.map((e, i) => `<div class="fitem" data-i="${i}"><div class="k"><span>${esc(e.kind)}${e.ticker ? " · " + esc(e.ticker) : ""}${e.posted === false ? " · not posted" : ""}</span><span>${esc(when(e.at))}</span></div>
+      <div class="h">${esc(e.headline)}</div><pre>${esc((e.text || "").replace(/:[a-z0-9_+-]+:/g, "").replace(/\*\*/g, ""))}</pre></div>`).join("")
+    : `<div class="empty">Nothing yet.</div>`;
+}
+
+function renderStatus() {
+  const s = S.status, pill = $("status");
+  pill.className = "pill " + s.state;
+  $("statusText").textContent = {running: "Running", scanning: "Scanning…", paused: "Paused", stopped: "Scanner not running"}[s.state];
+  let sub = "";
+  if (s.state === "running" && s.next_check) sub = " · next check " + when(s.next_check);
+  else if (s.state === "paused" && s.pause_requested) sub = " · pausing…";
+  else if (s.state === "stopped") sub = s.heartbeat ? " · last seen " + ago(s.heartbeat) : "";
+  if (s.scan_requested) sub = " · scan requested…";
+  $("statusSub").textContent = sub;
+  $("btnPause").textContent = s.state === "paused" ? "Resume" : "Pause";
+  $("btnPause").disabled = $("btnScan").disabled = !s.alive;
+  const sc = S.scan;
+  $("updated").textContent = sc.scanned_at ? `Last scan ${when(sc.scanned_at)}${sc.source ? " · " + sc.source : ""}${sc.error_count ? " · " + sc.error_count + " errors" : ""}` : "No scan yet";
+}
+
+function render() {
+  renderStatus(); renderKpis();
+  renderChart();
+  const setups = S.setups || [];
+  $("setups").innerHTML = setups.length ? setups.map(setupCard).join("") : `<div class="card empty">No bearish 4h setup on the last completed 4h candle. When one triggers it shows here with its trade plan, and goes to Slack.</div>`;
+  const rows = interesting();
+  $("watch").innerHTML = rows.length ? rows.map(watchCard).join("") : `<div class="card empty">No scan results yet.</div>`;
+  $("watchNote").textContent = rows.length ? "most active first · ▲▼ = which way each timeframe leans" : "";
+  renderPositions(); renderFeed();
+}
+
+// ---------------------------------------------------------------- events
+document.addEventListener("click", ev => {
+  const k = ev.target.closest("[data-k]");
+  if (k && S) { chartKey = k.dataset.k; chartPinned = true; render(); if (k.classList.contains("tcard")) window.scrollTo({top: 0, behavior: "smooth"}); return; }
+  const f = ev.target.closest(".fitem"); if (f) f.classList.toggle("open");
+});
+async function control(action) {
+  try {
+    await fetch("/api/control", {method: "POST", headers: {"Content-Type": "application/json", "X-ETF-Scanner": "1"}, body: JSON.stringify({action})});
+  } finally { load(); }
+}
+$("btnPause").onclick = () => control(S && S.status.state === "paused" ? "resume" : "pause");
+$("btnScan").onclick = () => control("scan_now");
+let resizeT; window.addEventListener("resize", () => { clearTimeout(resizeT); resizeT = setTimeout(() => S && renderChart(), 150); });
+
+async function load() {
+  try {
+    const r = await fetch("/api/state", {cache: "no-store"});
+    S = await r.json();
+    const open = [...document.querySelectorAll(".fitem.open")].map(e => e.dataset.i);
+    render();
+    open.forEach(i => { const e = document.querySelector(`.fitem[data-i="${i}"]`); if (e) e.classList.add("open"); });
+  } catch (e) {
+    $("status").className = "pill stopped"; $("statusText").textContent = "Dashboard server stopped"; $("statusSub").textContent = "";
+  }
+}
+load(); setInterval(load, 5000);
+</script>
+</body>
+</html>

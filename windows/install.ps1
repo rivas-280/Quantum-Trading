@@ -15,7 +15,7 @@
        at boot (whether or not you're logged in), restarts it if it crashes, and
        re-checks every 15 minutes that it's still running
     7. Starts it now
-    8. Adds an "ETF Scanner" dashboard shortcut to the Desktop and Start menu
+    8. Adds "ETF Scanner" and "ETF Scanner (web)" dashboard shortcuts to the Desktop and Start menu
 #>
 #Requires -RunAsAdministrator
 $ErrorActionPreference = "Stop"
@@ -249,12 +249,23 @@ foreach ($dir in @([Environment]::GetFolderPath("Desktop"), [Environment]::GetFo
     $lnk.Description      = "ETF Signal Scanner dashboard: status, last scan, start / pause"
     $lnk.Save()
 }
-Write-Host "Shortcut added to the Desktop and the Start menu."
+$Web = Join-Path $Skill "scripts\web_dashboard.py"
+foreach ($dir in @([Environment]::GetFolderPath("Desktop"), [Environment]::GetFolderPath("Programs"))) {
+    $lnk = $shell.CreateShortcut((Join-Path $dir "ETF Scanner (web).lnk"))
+    $lnk.TargetPath       = $Pyw
+    $lnk.Arguments        = "`"$Web`""
+    $lnk.WorkingDirectory = $Repo
+    $lnk.IconLocation     = "$Icon,0"
+    $lnk.Description      = "ETF Signal Scanner web dashboard (opens in your browser, this PC only)"
+    $lnk.Save()
+}
+Write-Host "Shortcuts added to the Desktop and the Start menu."
 Write-Host @"
 
 Done. The scanner now runs on its own:
   - Open the dashboard with the 'ETF Scanner' icon on the Desktop (or Start menu) to see
-    its status and the last scan, and to start, pause or scan now.
+    its status and the last scan, and to start, pause or scan now. 'ETF Scanner (web)'
+    opens the same in your browser, with charts, setups and trade plans.
   - It posts 'ETF scanner started' to #etf-scanner each time it starts, alerts for new
     SIGNALs, a message when it stops for the day, and data-outage notices.
   - Log file:   $Log
