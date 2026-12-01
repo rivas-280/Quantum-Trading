@@ -345,6 +345,31 @@ Each loss level is posted once. A level is recorded only after Slack accepts the
 post, so a failed post is retried on the next scan. Nothing is ever sold.
 `scan.py --positions` shows the same table in a terminal.
 
+### Positions from Webull (read-only)
+
+With `webull_account.enabled: true`, every `sync_minutes` (15) the scanner reads
+your Webull holdings and account value with the same App Key and approved login
+as the market data. It only asks Webull for the account list, balance and
+positions; it never places, changes or cancels an order.
+
+- Each stock/ETF holding becomes a position (`webull-TICKER`) with Webull's
+  average cost and share count, so loss alerts, the dashboard and the trade
+  plans' "you hold ..." warnings use your real positions. A manual entry for a
+  ticker Webull holds is replaced; manual entries for anything else stay.
+- The account value goes to `state/account.json` and sizes trade plans in
+  dollars (`risk.account_value` in config overrides it).
+- If Webull can't be reached (for example, the login needs approving again), the
+  last positions are kept and the error is listed with the scan's errors.
+
+Try it first without saving anything:
+
+```bash
+python scripts/scan.py --webull-positions --no-state --show-fields
+```
+
+`--show-fields` prints the field names Webull's responses used (never values),
+which helps if a layout isn't recognised.
+
 ## 7. Check before buying
 
 `scan.py --check SOXL`, or the dashboard's **Check** box, runs the 4h-lean test

@@ -1545,6 +1545,7 @@ def add_bear_setups(scan: dict, cfg: dict, now: dt.datetime, use_state: bool = T
     want = expected_setup_bar(now).isoformat()
     need = min_bars_needed(cfg["indicators"])
     held = {p["ticker"] for p in read_positions()} if use_state else set()
+    risk = dict(cfg.get("risk") or {}, account_value=account_value(cfg) if use_state else (cfg.get("risk") or {}).get("account_value"))
     for res in scan.get("results", []):
         t = res["ticker"]
         if res.get("role") != "underlying" or checked.get(t) == want:
@@ -1567,7 +1568,7 @@ def add_bear_setups(scan: dict, cfg: dict, now: dt.datetime, use_state: bool = T
         posted[t] = setup["bar"]
         scan["setups"].append({"ticker": t, "name": res.get("name", t), "new": new, "setup": setup,
                                "plan": trade_plan(t, setup, res.get("trade_bear", []), res.get("trade_bull", []),
-                                                  scfg, cfg.get("risk") or {}, held)})
+                                                  scfg, risk, held)})
     if use_state:
         SETUP_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
         SETUP_STATE_FILE.write_text(json.dumps({"checked": checked, "posted": posted}, indent=2))
@@ -1954,6 +1955,12 @@ def scan_once(cfg: dict, args) -> dict:
         track_ma_moves(scan, cfg, frames, now)
     msgs = update_status(now, cfg, scan) if track else []
     add_4h_checks(scan, cfg)
+    if not args.no_state:
+        acct = sync_webull_account(cfg, now)
+        if acct:
+            scan["account_sync"] = {k: v for k, v in acct.items() if k not in ("positions", "fields")}
+            if acct.get("error"):
+                scan["errors"].append({"ticker": "Webull account", "error": acct["error"]})
     add_bear_setups(scan, cfg, now, use_state=not args.no_state)
     signals = build_notification(scan, cfg)
     chart_frames = dict(frames)
@@ -2430,6 +2437,59 @@ def entry_check_text(c: dict) -> list[str]:
 
 POSITIONS_FILE = SKILL_DIR / "state" / "positions.json"          # written by the dashboard
 POSITION_ALERTS_FILE = SKILL_DIR / "state" / "position_alerts.json"   # written by the scanner
+ACCOUNT_FILE = SKILL_DIR / "state" / "account.json"            # Webull account value + last sync
+
+
+def webull_account_settings(cfg: dict) -> dict:
+    w = cfg.get("webull_account") or {}
+    return {"enabled": bool(w.get("enabled", False)), "sync_minutes": float(w.get("sync_minutes", 15)),
+            "account_id": w.get("account_id") or None}
+
+
+def sync_webull_account(cfg: dict, now: dt.datetime, force: bool = False, show_fields: bool = False,
+                        write: bool = True) -> dict | None:
+    """Copy Webull holdings into state/positions.json and the account value into
+    state/account.json (read-only on the Webull side). Runs at most every
+    webull_account.sync_minutes unless forced; never raises. Returns a summary
+    ({"error": ...} on failure), or None when it didn't run."""
+    opts = webull_account_settings(cfg)
+    if not (opts["enabled"] or force):
+        return None
+    state = _read_json(ACCOUNT_FILE)
+    try:
+        last = dt.datetime.fromisoformat(state["synced_at"])
+        due = (now - last).total_seconds() >= opts["sync_minutes"] * 60
+    except (KeyError, TypeError, ValueError):
+        due = True
+    if not (due or force):
+        return None
+    stamp = now.astimezone(ET).isoformat(timespec="seconds")
+    try:
+        import webull_account as wa
+        got = wa.fetch(opts["account_id"], show_fields=show_fields)
+    except Exception as exc:
+        err = f"{type(exc).__name__}: {exc}"[:300]
+        if write:
+            write_json_atomic(ACCOUNT_FILE, {**state, "error": err, "error_at": stamp, "synced_at": stamp})
+        return {"error": err}
+    existing = [p for p in (_read_json(POSITIONS_FILE).get("positions") or []) if isinstance(p, dict)]
+    merged, summary = wa.merge_positions(existing, got["positions"], now)
+    if write:
+        write_json_atomic(POSITIONS_FILE, {"positions": merged})
+        write_json_atomic(ACCOUNT_FILE, {"synced_at": stamp, "account_value": got["account_value"], "cash": got["cash"],
+                                         "account": f"...{got['account_id_suffix']}", "positions": len(got["positions"]),
+                                         "error": None})
+    return {**summary, "account_value": got["account_value"], "cash": got["cash"],
+            "positions": got["positions"], "fields": got.get("fields")}
+
+
+def account_value(cfg: dict) -> float | None:
+    """risk.account_value from config, else the last Webull sync's account value."""
+    v = (cfg.get("risk") or {}).get("account_value")
+    if v:
+        return float(v)
+    got = _read_json(ACCOUNT_FILE).get("account_value")
+    return float(got) if isinstance(got, (int, float)) and got > 0 else None
 
 
 def read_positions() -> list[dict]:
@@ -3031,6 +3091,11 @@ def main(argv=None) -> int:
     p.add_argument("--alpaca-check", action="store_true", help="test the saved Alpaca keys with one small request")
     p.add_argument("--webull-login", action="store_true",
                    help="log in to the Webull OpenAPI (approve the request in the Webull app), check data access, and exit")
+    p.add_argument("--webull-positions", action="store_true",
+                   help="read your Webull positions and account value (read-only), save them for the dashboard "
+                        "and alerts (not with --no-state), print them, and exit")
+    p.add_argument("--show-fields", action="store_true",
+                   help="with --webull-positions: also print the field NAMES Webull's responses used (no values)")
     p.add_argument("--check", metavar="TICKER[,TICKER]",
                    help="before buying: does the 4h chart of each fund's underlying lean your way? (e.g. SOXL,SOXS)")
     p.add_argument("--positions", action="store_true",
@@ -3151,6 +3216,30 @@ def main(argv=None) -> int:
         print(("Webull: " if result["ok"] else "Webull problem: ") + result["message"]
               + (f" (login valid until {exp:%a %b %d})" if result["ok"] and exp else ""), flush=True)
         return 0 if result["ok"] else 1
+
+    if args.webull_positions:
+        got = sync_webull_account(cfg, dt.datetime.now(tz=ET), force=True, show_fields=args.show_fields,
+                                  write=not args.no_state)
+        if got.get("error"):
+            print(f"Webull account problem: {got['error']}", file=sys.stderr, flush=True)
+            return 1
+        val = got.get("account_value")
+        print(f"Webull account value: {'$' + format(val, ',.2f') if val else 'not found'}"
+              + (f"   cash: ${got['cash']:,.2f}" if got.get("cash") is not None else ""))
+        print(f"{'TICKER':<8}{'SHARES':>10}{'AVG COST':>12}{'PRICE':>12}{'P&L':>12}")
+        for h in got["positions"]:
+            print(f"{h['ticker']:<8}{h['shares']:>10g}{h['cost']:>12,.2f}"
+                  f"{(format(h['price'], ',.2f') if h['price'] else '-'):>12}"
+                  f"{(format(h['unrealized_pl'], ',.2f') if h['unrealized_pl'] is not None else '-'):>12}")
+        if not got["positions"]:
+            print("(no stock/ETF positions found)")
+        if not args.no_state:
+            print(f"Saved: {got['webull']} Webull positions, {got['manual_kept']} manual kept, "
+                  f"{got['manual_replaced']} manual replaced by Webull's"
+                  + (f"; no longer held: {', '.join(got['closed'])}" if got["closed"] else "") + ".")
+        for name, fields in (got.get("fields") or {}).items():
+            print(f"\n{name} fields: {', '.join(fields) or '(empty)'}")
+        return 0
 
     if args.check:
         results, failed = [], False

@@ -173,6 +173,12 @@ which waits for each bar to close and rescans every `interval_minutes`.
 When the user asks to change thresholds, timeframe, interval, tickers or rules,
 edit `config.yaml` (it is commented) rather than the script. Useful knobs:
 
+- `setups.bear_4h` / `risk`: the backtested 4h bearish setup (stop, target, hold,
+  weak ETFs) and trade-plan sizing (risk per trade, max position, account value).
+- `webull_account.enabled` / `sync_minutes`: read-only sync of Webull holdings into
+  the positions and of the account value into trade-plan sizing. To check it:
+  `scan.py --webull-positions --no-state --show-fields`.
+
 - `data.timeframes`: charts to evaluate (default `[1h, 2h, 4h, 1d]`; 2h/3h/4h are
   built from 1h bars). `data.closed_bars_only` (default false) controls whether
   the still-forming bar counts.

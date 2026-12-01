@@ -18,8 +18,9 @@ ET = scan.ET
 
 @pytest.fixture(autouse=True)
 def _isolated_setup_state(tmp_path, monkeypatch):
-    """Keep the 4h-setup state of test scans out of the real state folder."""
+    """Keep the 4h-setup and account state of test scans out of the real state folder."""
     monkeypatch.setattr(scan, "SETUP_STATE_FILE", tmp_path / "bear_setups.json")
+    monkeypatch.setattr(scan, "ACCOUNT_FILE", tmp_path / "account.json")
 
 
 @pytest.fixture

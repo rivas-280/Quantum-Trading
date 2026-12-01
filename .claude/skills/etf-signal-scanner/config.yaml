@@ -337,6 +337,18 @@ positions:
   loss_alert_pct: 10
   repeat_every_pct: 10
 
+# Read-only Webull account sync: copies your Webull holdings (average cost and
+# shares) into the dashboard's positions, so loss alerts and the trade plans'
+# "you hold ..." warnings use them, and the account value into state/account.json
+# to size trade plans in dollars. Uses webull_credentials.yaml and the approved
+# login token; never places or changes orders. A manual position for a ticker
+# Webull holds is replaced by Webull's. Test it first with:
+#   python scripts/scan.py --webull-positions --no-state --show-fields
+webull_account:
+  enabled: false
+  sync_minutes: 15
+  account_id: null      # null = the first account Webull lists
+
 # ---------------------------------------------------------------- universe
 # underlying = what gets scanned.
 # bull = leveraged funds (TICKER: leverage) to look at on a bullish setup.
