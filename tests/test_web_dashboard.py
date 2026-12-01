@@ -235,3 +235,53 @@ def test_health_never_has_secrets(state):
     h = web.build_state(NOW)["health"]
     assert h["slack_webhook"] is True and h["source_error"] == "Webull 429" and h["errors"][0]["ticker"] == "SPY"
     assert all(not isinstance(v, str) or "hooks.slack.com" not in v for v in h.values())
+
+
+def _bars(n=400, freq="h"):
+    import numpy as np
+    rng = np.random.default_rng(7)
+    c = 100 * np.exp(np.cumsum(np.r_[np.full(n // 2, 0.002), np.full(n - n // 2, -0.002)] + rng.normal(0, 0.005, n)))
+    o = np.r_[c[0], c[:-1]]
+    idx = pd.date_range("2026-09-01 09:30", periods=n, freq=freq, tz=ET)
+    return pd.DataFrame({"open": o, "high": np.maximum(o, c) * 1.002, "low": np.minimum(o, c) * 0.998, "close": c,
+                         "volume": rng.integers(1000, 9000, n)}, index=idx)
+
+
+def test_chart_payload_has_candles_indicators_and_drawings():
+    cfg = scan.load_config(SKILL / "config.yaml")
+    bars = _bars()
+    got = web.core.chart_payload("XLE", "1h", bars, cfg, source="webull", show=150)
+    n = len(got["c"])
+    assert n == 150 and got["t"][-1] == int(bars.index[-1].timestamp()) and got["c"][-1] == pytest.approx(bars["close"].iloc[-1], abs=1e-3)
+    for series in (got["o"], got["h"], got["l"], got["v"], got["bb"]["u"], got["bb"]["m"], got["bb"]["l"],
+                   got["stoch"]["k"], got["stoch"]["d"], got["macd"]["m"], got["macd"]["s"], got["macd"]["h"]):
+        assert len(series) == n
+    assert set(got["rsi"]) == {str(k) for k in cfg["indicators"]["rsi"]["lengths"]}
+    assert got["verdict"]["enabled"] >= 3 and 0 <= got["verdict"]["bear_met"] <= 4
+    d = got["drawings"]
+    assert set(d) == {"lines", "hlines", "zones", "markers"}
+    for ln in d["lines"]:                                   # clipped to the window
+        assert 0 <= ln["x0"] <= ln["x1"] < n
+    for m in d["markers"]:
+        assert 0 <= m["i"] < n and m["dir"] in ("bull", "bear")
+    json.dumps(got)                                          # NaN-free, so the browser can parse it
+    assert "NaN" not in json.dumps(got)
+
+
+def test_chart_endpoint(server, monkeypatch):
+    cfg = scan.load_config(SKILL / "config.yaml")
+    monkeypatch.setattr(web.core, "load_chart", lambda t, tf, c=None: web.core.chart_payload(t, tf, _bars(), cfg))
+    code, body = _req(server + "/api/chart?ticker=xle&tf=4h")
+    assert code == 200 and json.loads(body)["ticker"] == "XLE"
+    assert _req(server + "/api/chart?ticker=%3Cb%3E")[0] == 400
+
+    def down(t, tf, c=None):
+        raise RuntimeError("Webull 503")
+    monkeypatch.setattr(web.core, "load_chart", down)
+    code, body = _req(server + "/api/chart?ticker=XLE&tf=1h")
+    assert code == 502 and "Webull 503" in json.loads(body)["error"]
+
+
+def test_load_chart_rejects_unknown_timeframe():
+    with pytest.raises(ValueError):
+        web.core.load_chart("XLE", "3h")

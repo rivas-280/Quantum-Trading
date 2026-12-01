@@ -53,6 +53,15 @@
   .bigval { font-size: 30px; font-weight: 650; font-variant-numeric: tabular-nums; }
   #chart { position: relative; height: 320px; margin-top: 4px; }
   #chart svg { width: 100%; height: 100%; display: block; overflow: visible; }
+  #candles { position: relative; height: 640px; margin-top: 4px; display: none; user-select: none; }
+  #candles canvas { width: 100%; height: 100%; display: block; cursor: crosshair; }
+  #candles.on { display: block; }
+  .ctools { display: none; align-items: center; gap: 6px; flex-wrap: wrap; margin: 2px 0 6px; }
+  .ctools.on { display: flex; }
+  .ctools .sep { width: 1px; height: 18px; background: var(--line); margin: 0 4px; }
+  .legend { font-size: 12px; color: var(--muted); min-height: 18px; font-variant-numeric: tabular-nums; }
+  .legend b { color: var(--text); font-weight: 600; }
+  .cnote { font-size: 12px; color: var(--muted); margin-left: auto; }
   .tip { position: absolute; pointer-events: none; background: #0f0d16; border: 1px solid var(--line); border-radius: 10px;
          padding: 7px 10px; font-size: 12.5px; white-space: nowrap; display: none; box-shadow: 0 6px 20px rgba(0,0,0,.4); }
   .tip b { display: block; font-size: 14px; }
@@ -181,7 +190,16 @@
           <span class="spacer"></span>
           <div class="chips" id="chartChips"></div>
         </div>
+        <div class="ctools" id="ctools">
+          <span id="ctfs"></span><span class="sep"></span>
+          <button class="chip on" id="tBB" title="Bollinger Bands (20, 2)">Bollinger</button>
+          <button class="chip on" id="tInd" title="RSI, StochRSI and MACD panels">Indicators</button>
+          <button class="chip on" id="tDraw" title="Pattern lines and targets, channels and wedges, setups, open gaps">Drawings</button>
+          <span class="cnote" id="cnote"></span>
+        </div>
+        <div class="legend" id="clegend"></div>
         <div id="chart"><div class="tip" id="tip"></div></div>
+        <div id="candles"><canvas id="cv"></canvas></div>
       </div>
 
       <div class="section-title"><h2>Bearish 4h setups</h2><span class="muted small">backtested: about 62% of these fell over 2 days vs 51% at random</span></div>
@@ -390,7 +408,8 @@ function renderChart() {
   const opts = chartOptions();
   if (!chartPinned || !opts.includes(chartKey)) chartKey = opts[0] || null;
   $("chartChips").innerHTML = opts.map(k => `<button class="chip ${k === chartKey ? "on" : ""}" data-k="${esc(k)}">${k === "ACCOUNT" ? "Account" : esc(k)}</button>`).join("");
-  if (!chartKey) { $("chartCap").textContent = "Chart"; $("chartVal").textContent = "—"; $("chartSub").textContent = ""; drawBig(null); return; }
+  if (!chartKey) { showModeLine(true); $("chartCap").textContent = "Chart"; $("chartVal").textContent = "—"; $("chartSub").textContent = ""; drawBig(null); return; }
+  if (chartKey === "ACCOUNT" || !chartKey) showModeLine(true);
   if (chartKey === "ACCOUNT") {
     const h = S.account.history.map(([t, v]) => [new Date(t).getTime(), v]);
     $("chartCap").textContent = "Account value (Webull)";
@@ -400,15 +419,200 @@ function renderChart() {
     drawBig(h, v => money(v, 0));
     return;
   }
-  const r = rowFor(chartKey), sp = r && r.spark, st = setupFor(chartKey);
-  const pts = sp ? sp.t.map((t, i) => [t * 1000, sp.c[i]]) : null;
-  $("chartCap").textContent = `${chartKey} · ${r ? r.name : ""} · ${sp ? sp.tf + " closes" : ""}`;
+  const r = rowFor(chartKey);
+  $("chartCap").textContent = `${chartKey}${r ? " · " + r.name : ""}`;
   $("chartVal").textContent = money(r ? r.price : null);
-  const chg = sp && sp.c.length > 1 ? (sp.c[sp.c.length - 1] / sp.c[0] - 1) * 100 : null;
-  $("chartSub").innerHTML = chg == null ? "" : `<span class="${cls(chg)}">${pct(chg)}</span> <span class="muted">over the last ${sp.c.length} ${esc(sp.tf)} candles</span>`;
-  const levels = st ? [{v: st.plan.stop, label: "stop", color: "var(--bad)"}, {v: st.plan.target, label: "target", color: "var(--good)"}] : [];
-  drawBig(pts, v => "$" + v.toFixed(2), levels);
+  showCandles(chartKey);
 }
+
+// ---------------------------------------------------------------- candle chart (indicators + drawings)
+const CTFS = [["15m", "15m"], ["1h", "1h"], ["2h", "2h"], ["4h", "4h"], ["1d", "1D"]];
+const C = {tf: "1h", data: {}, loading: {}, key: null, count: 120, offset: 0, hover: null, bb: true, ind: true, draw: true, drag: null};
+const COL = {up: "#3fb97a", down: "#f2555a", bb: "#6c8cff", mid: "#e3b341", grid: "#221f2e", text: "#918ca6", cross: "#5f5a73",
+             r1: "#e3b341", r2: "#b48cff", k: "#6c8cff", d: "#ff8a3d", macd: "#6c8cff", sig: "#ff8a3d",
+             pattern: "#ff8a3d", trend: "#b48cff", setup: "#e3b341", target: "#3fb97a", stop: "#f2555a", zone: "rgba(108,140,255,.12)"};
+
+function showModeLine(on) {
+  $("chart").style.display = on ? "" : "none";
+  $("candles").classList.toggle("on", !on);
+  $("ctools").classList.toggle("on", !on);
+  if (on) $("clegend").textContent = "";
+}
+
+async function showCandles(ticker) {
+  showModeLine(false);
+  $("ctfs").innerHTML = CTFS.map(([k, l]) => `<button class="chip ${k === C.tf ? "on" : ""}" data-ctf="${k}">${l}</button>`).join(" ");
+  const key = ticker + "|" + C.tf, hit = C.data[key];
+  if (C.key !== key) { C.key = key; C.offset = 0; C.hover = null; }
+  if (hit && !hit.error) drawCandles(hit);
+  if (hit && Date.now() - hit.at < 60000) { if (hit.error) candleError(ticker, hit.error); return; }
+  if (C.loading[key]) return;
+  C.loading[key] = true;
+  if (!hit) { $("cnote").textContent = `Loading ${ticker} ${C.tf} candles…`; clearCanvas(); }
+  try {
+    const r = await fetch(`/api/chart?ticker=${encodeURIComponent(ticker)}&tf=${C.tf}`, {cache: "no-store"});
+    const d = await r.json();
+    C.data[key] = r.ok ? {...d, at: Date.now()} : {error: d.error || "HTTP " + r.status, at: Date.now()};
+  } catch (e) { C.data[key] = {error: String(e), at: Date.now()}; }
+  finally { C.loading[key] = false; }
+  if (C.key === key && chartKey === ticker) { const d = C.data[key]; d.error ? candleError(ticker, d.error) : drawCandles(d); }
+}
+
+function candleError(ticker, err) {
+  // fall back to the scan's hourly closes so there is still a picture
+  const r = rowFor(ticker), sp = r && r.spark, st = setupFor(ticker);
+  showModeLine(true); $("ctools").classList.add("on");
+  $("cnote").innerHTML = `<span class="err">${esc(err)}</span>`;
+  $("chartSub").textContent = "";
+  const levels = st ? [{v: st.plan.stop, label: "stop", color: "var(--bad)"}, {v: st.plan.target, label: "target", color: "var(--good)"}] : [];
+  drawBig(sp ? sp.t.map((t, i) => [t * 1000, sp.c[i]]) : null, v => "$" + v.toFixed(2), levels);
+}
+
+function clearCanvas() { const cv = $("cv"), x = cv.getContext("2d"); x.clearRect(0, 0, cv.width, cv.height); }
+
+function fmtP(v) { return v == null ? "—" : v >= 1000 ? v.toFixed(0) : v >= 100 ? v.toFixed(1) : v.toFixed(2); }
+
+function drawCandles(d) {
+  const cv = $("cv"), box = $("candles"), dpr = window.devicePixelRatio || 1;
+  const W = box.clientWidth, H = box.clientHeight;
+  if (!W) return;
+  cv.width = W * dpr; cv.height = H * dpr;
+  const x = cv.getContext("2d"); x.setTransform(dpr, 0, 0, dpr, 0, 0); x.clearRect(0, 0, W, H);
+  x.font = "11px Segoe UI, system-ui, sans-serif"; x.textBaseline = "middle";
+  const n = d.c.length; if (!n) return;
+  C.count = Math.max(20, Math.min(n, C.count)); C.offset = Math.max(0, Math.min(n - C.count, C.offset));
+  const end = n - C.offset, start = Math.max(0, end - C.count), vis = end - start;
+  const R = 70, L = 6, B = 22, gap = 8;
+  const panes = C.ind ? [["price", .55], ["rsi", .15], ["stoch", .15], ["macd", .15]] : [["price", 1]];
+  let top = 4; const P = {};
+  const avail = H - B - 4 - gap * (panes.length - 1);
+  for (const [k, f] of panes) { P[k] = {t: top, b: top + avail * f}; top += avail * f + gap; }
+  const cw = (W - L - R) / vis, X = i => L + (i - start + .5) * cw;
+  const st = setupFor(d.ticker), dr = d.drawings || {lines: [], hlines: [], zones: [], markers: []};
+  // price range
+  let lo = Infinity, hi = -Infinity;
+  for (let i = start; i < end; i++) { if (d.l[i] != null) lo = Math.min(lo, d.l[i]); if (d.h[i] != null) hi = Math.max(hi, d.h[i]);
+    if (C.bb) { if (d.bb.u[i] != null) hi = Math.max(hi, d.bb.u[i]); if (d.bb.l[i] != null) lo = Math.min(lo, d.bb.l[i]); } }
+  const pad = (hi - lo) * .06 || 1; lo -= pad; hi += pad;
+  const Y = v => P.price.t + (1 - (v - lo) / (hi - lo)) * (P.price.b - P.price.t);
+  const ticks = (a, b, p) => niceTicks(a, b, 4).forEach(v => { const y = p(v); x.strokeStyle = COL.grid; x.lineWidth = 1; x.beginPath(); x.moveTo(L, y); x.lineTo(W - R, y); x.stroke(); x.fillStyle = COL.text; x.fillText(fmtP(v), W - R + 6, y); });
+  ticks(lo, hi, Y);
+  // volume (faint, bottom fifth of the price pane)
+  if (d.v && d.v.length) {
+    let vmax = 0; for (let i = start; i < end; i++) vmax = Math.max(vmax, d.v[i] || 0);
+    const vh = (P.price.b - P.price.t) * .18;
+    for (let i = start; i < end; i++) { if (!d.v[i]) continue; const h = d.v[i] / vmax * vh;
+      x.fillStyle = d.c[i] >= d.o[i] ? "rgba(63,185,122,.18)" : "rgba(242,85,90,.18)"; x.fillRect(X(i) - cw * .35, P.price.b - h, Math.max(1, cw * .7), h); }
+  }
+  const path = (arr, yf, color, w = 1.3, dash) => { x.strokeStyle = color; x.lineWidth = w; x.setLineDash(dash || []); x.beginPath(); let on = false;
+    for (let i = start; i < end; i++) { const v = arr[i]; if (v == null) { on = false; continue; } const px = X(i), py = yf(v); on ? x.lineTo(px, py) : x.moveTo(px, py); on = true; } x.stroke(); x.setLineDash([]); };
+  x.save(); x.beginPath(); x.rect(L, P.price.t, W - R - L, P.price.b - P.price.t); x.clip();
+  if (C.bb) {
+    x.fillStyle = "rgba(108,140,255,.06)"; x.beginPath(); let first = true;
+    for (let i = start; i < end; i++) if (d.bb.u[i] != null) { first ? x.moveTo(X(i), Y(d.bb.u[i])) : x.lineTo(X(i), Y(d.bb.u[i])); first = false; }
+    for (let i = end - 1; i >= start; i--) if (d.bb.l[i] != null) x.lineTo(X(i), Y(d.bb.l[i]));
+    x.fill(); path(d.bb.u, Y, COL.bb, 1); path(d.bb.l, Y, COL.bb, 1); path(d.bb.m, Y, COL.mid, 1, [4, 3]);
+  }
+  // drawings
+  if (C.draw) {
+    for (const z of dr.zones) { const y0 = Y(z.y1), y1 = Y(z.y0), x0 = Math.max(L, X(z.from)); x.fillStyle = COL.zone; x.fillRect(x0, y0, W - R - x0, y1 - y0);
+      x.fillStyle = COL.text; x.fillText(z.label, x0 + 4, y0 + 8); }
+    for (const ln of dr.lines) { x.strokeStyle = COL[ln.kind] || COL.pattern; x.lineWidth = ln.kind === "trend" ? 1.4 : 1.6; x.setLineDash(ln.kind === "setup" ? [5, 3] : []);
+      x.beginPath(); x.moveTo(X(ln.x0), Y(ln.y0)); x.lineTo(X(ln.x1), Y(ln.y1)); x.stroke(); x.setLineDash([]);
+      if (ln.label) { x.fillStyle = COL[ln.kind]; x.fillText(ln.label, Math.max(L + 4, X(ln.x0) + 4), Y(ln.y0) - 9); } }
+    const hl = [...dr.hlines];
+    if (st) hl.push({y: st.plan.stop, kind: "stop", label: "4h setup stop", from: 0}, {y: st.plan.target, kind: "target", label: "4h setup target", from: 0});
+    const tags = [];
+    for (const h of hl) { if (h.y < lo || h.y > hi) continue; const y = Y(h.y), x0 = Math.max(L, X(h.from || 0));
+      x.strokeStyle = COL[h.kind] || COL.text; x.lineWidth = 1; x.setLineDash([4, 4]); x.beginPath(); x.moveTo(x0, y); x.lineTo(W - R, y); x.stroke(); x.setLineDash([]);
+      tags.push({y: y - 7, text: `${h.label} ${fmtP(h.y)}`, color: COL[h.kind] || COL.text}); }
+    tags.sort((a, b) => a.y - b.y);                       // keep labels from sitting on each other
+    for (let k = 1; k < tags.length; k++) tags[k].y = Math.max(tags[k].y, tags[k - 1].y + 15);
+    x.textAlign = "right";
+    for (const t of tags) { x.fillStyle = "rgba(21,19,29,.85)"; const w = x.measureText(t.text).width; x.fillRect(W - R - 8 - w, t.y - 7, w + 6, 14);
+      x.fillStyle = t.color; x.fillText(t.text, W - R - 5, t.y); }
+    x.textAlign = "left";
+  }
+  // candles
+  for (let i = start; i < end; i++) { if (d.c[i] == null) continue; const up = d.c[i] >= d.o[i], c = up ? COL.up : COL.down, px = X(i);
+    x.strokeStyle = c; x.lineWidth = 1; x.beginPath(); x.moveTo(px, Y(d.h[i])); x.lineTo(px, Y(d.l[i])); x.stroke();
+    const yo = Y(d.o[i]), yc = Y(d.c[i]); x.fillStyle = c; x.fillRect(px - cw * .35, Math.min(yo, yc), Math.max(1, cw * .7), Math.max(1, Math.abs(yc - yo))); }
+  if (C.draw) for (const m of dr.markers) { const i = m.i; if (i < start || i >= end) continue; const bull = m.dir === "bull";
+    const y = bull ? Y(d.l[i]) + 12 : Y(d.h[i]) - 12; x.fillStyle = bull ? COL.up : COL.down; x.beginPath();
+    x.moveTo(X(i), y + (bull ? -6 : 6)); x.lineTo(X(i) - 5, y + (bull ? 3 : -3)); x.lineTo(X(i) + 5, y + (bull ? 3 : -3)); x.fill();
+    if (m === dr.markers[dr.markers.length - 1] || i === C.hover) {      // name the newest one, or the one under the cursor
+      const w = x.measureText(m.label).width, lx = Math.max(L + w / 2, Math.min(W - R - w / 2 - 2, X(i)));
+      x.fillStyle = "rgba(21,19,29,.85)"; x.fillRect(lx - w / 2 - 3, y + (bull ? 14 : -14) - 7, w + 6, 14);
+      x.fillStyle = "#eeebf7"; x.textAlign = "center"; x.fillText(m.label, lx, y + (bull ? 14 : -14)); x.textAlign = "left"; } }
+  x.restore();
+  // last price tag
+  const lc = d.c[end - 1]; if (lc != null) { const y = Y(lc); x.fillStyle = d.c[end - 1] >= d.o[end - 1] ? COL.up : COL.down; x.fillRect(W - R + 2, y - 9, R - 4, 18); x.fillStyle = "#0b0a10"; x.fillText(fmtP(lc), W - R + 6, y); }
+  // indicator panes
+  const pane = (p, a, b, levels, draw) => { const yf = v => p.t + (1 - (v - a) / (b - a)) * (p.b - p.t);
+    x.strokeStyle = COL.grid; x.strokeRect(L, p.t, W - R - L, p.b - p.t);
+    for (const lv of levels) { const y = yf(lv); x.setLineDash([3, 3]); x.strokeStyle = "#3a3450"; x.beginPath(); x.moveTo(L, y); x.lineTo(W - R, y); x.stroke(); x.setLineDash([]); x.fillStyle = COL.text; x.fillText(lv, W - R + 6, y); }
+    x.save(); x.beginPath(); x.rect(L, p.t, W - R - L, p.b - p.t); x.clip(); draw(yf); x.restore(); };
+  if (C.ind) {
+    const rk = Object.keys(d.rsi);
+    pane(P.rsi, 0, 100, [30, 70], yf => rk.forEach((k, j) => path(d.rsi[k], yf, j ? COL.r2 : COL.r1)));
+    pane(P.stoch, 0, 100, [20, 80], yf => { path(d.stoch.k, yf, COL.k); path(d.stoch.d, yf, COL.d); });
+    let m = 0; for (let i = start; i < end; i++) for (const a of [d.macd.m, d.macd.s, d.macd.h]) if (a[i] != null) m = Math.max(m, Math.abs(a[i]));
+    m = m * 1.1 || 1;
+    pane(P.macd, -m, m, [], yf => { const z = yf(0);
+      for (let i = start; i < end; i++) { const h = d.macd.h[i]; if (h == null) continue; const rising = i > 0 && d.macd.h[i - 1] != null && h > d.macd.h[i - 1];
+        x.fillStyle = h >= 0 ? (rising ? COL.up : "rgba(63,185,122,.45)") : (rising ? "rgba(242,85,90,.45)" : COL.down);
+        x.fillRect(X(i) - cw * .3, Math.min(z, yf(h)), Math.max(1, cw * .6), Math.abs(yf(h) - z)); }
+      path(d.macd.m, yf, COL.macd); path(d.macd.s, yf, COL.sig); });
+    x.fillStyle = COL.text;
+    [[P.rsi, "RSI " + rk.join(" / ")], [P.stoch, "StochRSI 3 3 14 14"], [P.macd, "MACD 8 21 5"]].forEach(([p, t]) => x.fillText(t, L + 6, p.t + 9));
+  }
+  // time axis
+  x.fillStyle = COL.text; const step = Math.max(1, Math.round(vis / 7));
+  for (let i = start; i < end; i += step) { const t = new Date(d.t[i] * 1000);
+    const lab = d.tf === "1d" ? t.toLocaleDateString("en-US", {...ET, month: "short", day: "numeric"}) : t.toLocaleString("en-US", {...ET, month: "short", day: "numeric", hour: "numeric", minute: "2-digit"});
+    x.fillText(lab, Math.max(L, X(i) - 30), H - B / 2); }
+  // crosshair
+  const hv = C.hover;
+  if (hv != null && hv >= start && hv < end) { const px = X(hv); x.strokeStyle = COL.cross; x.setLineDash([3, 3]); x.beginPath(); x.moveTo(px, 0); x.lineTo(px, H - B); x.stroke(); x.setLineDash([]); }
+  C.geom = {L, R, cw, start, end, W};
+  legend(d, hv != null && hv >= start && hv < end ? hv : end - 1);
+  $("cnote").innerHTML = `${esc(d.source || "")}${d.note ? " · " + esc(d.note) : ""} · wheel to zoom, drag to pan, double-click to reset`;
+  const first = d.c[start], last = d.c[end - 1];
+  $("chartSub").innerHTML = first ? `<span class="${cls(last - first)}">${pct((last / first - 1) * 100)}</span> <span class="muted">over the ${vis} ${esc(d.tf)} candles shown</span>` : "";
+  if (d.verdict) { const v = d.verdict, n = v.enabled || 4;
+    $("chartSub").innerHTML += ` <span class="muted">· now: bullish ${v.bull_met}/${n}${v.bull_level ? " " + esc(v.bull_level) : ""}, bearish ${v.bear_met}/${n}${v.bear_level ? " " + esc(v.bear_level) : ""}</span>`; }
+}
+
+function legend(d, i) {
+  const t = new Date(d.t[i] * 1000).toLocaleString("en-US", {...ET, weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit"});
+  const f = v => v == null ? "—" : v.toFixed(1);
+  let s = `${esc(t)} ET &nbsp; O <b>${fmtP(d.o[i])}</b> H <b>${fmtP(d.h[i])}</b> L <b>${fmtP(d.l[i])}</b> C <b>${fmtP(d.c[i])}</b>`;
+  if (C.bb) s += ` &nbsp; BB <b>${fmtP(d.bb.l[i])}–${fmtP(d.bb.u[i])}</b>`;
+  if (C.ind) { s += " &nbsp; " + Object.keys(d.rsi).map(k => `RSI${k} <b>${f(d.rsi[k][i])}</b>`).join(" ");
+    s += ` &nbsp; K/D <b>${f(d.stoch.k[i])}/${f(d.stoch.d[i])}</b> &nbsp; MACD hist <b>${d.macd.h[i] == null ? "—" : d.macd.h[i].toFixed(3)}</b>`; }
+  $("clegend").innerHTML = s;
+}
+
+function currentCandles() { const d = C.data[C.key]; return d && !d.error ? d : null; }
+$("cv").addEventListener("mousemove", ev => {
+  const d = currentCandles(), g = C.geom; if (!d || !g) return;
+  const r = $("cv").getBoundingClientRect(), mx = ev.clientX - r.left;
+  if (C.drag) { const moved = Math.round((mx - C.drag.x) / g.cw); C.offset = Math.max(0, Math.min(d.c.length - C.count, C.drag.offset + moved)); }
+  C.hover = Math.max(g.start, Math.min(g.end - 1, g.start + Math.floor((mx - g.L) / g.cw)));
+  drawCandles(d);
+});
+$("cv").addEventListener("mouseleave", () => { C.hover = null; C.drag = null; const d = currentCandles(); if (d) drawCandles(d); });
+$("cv").addEventListener("mousedown", ev => { C.drag = {x: ev.clientX - $("cv").getBoundingClientRect().left, offset: C.offset}; });
+window.addEventListener("mouseup", () => { C.drag = null; });
+$("cv").addEventListener("wheel", ev => { const d = currentCandles(); if (!d) return; ev.preventDefault();
+  C.count = Math.max(20, Math.min(d.c.length, Math.round(C.count * (ev.deltaY > 0 ? 1.15 : 0.87)))); drawCandles(d); }, {passive: false});
+$("cv").addEventListener("dblclick", () => { const d = currentCandles(); if (!d) return; C.offset = 0; C.count = 120; drawCandles(d); });
+$("ctools").addEventListener("click", ev => {
+  const b = ev.target.closest("[data-ctf]");
+  if (b) { C.tf = b.dataset.ctf; C.key = null; renderChart(); return; }
+  const id = ev.target.id, map = {tBB: "bb", tInd: "ind", tDraw: "draw"};
+  if (map[id]) { C[map[id]] = !C[map[id]]; ev.target.classList.toggle("on", C[map[id]]); const d = currentCandles(); if (d) drawCandles(d); }
+});
 
 function leanBadge(r) {
   const order = (S.scan.timeframes || Object.keys(r.timeframes || {}));

@@ -345,6 +345,19 @@ class Handler(BaseHTTPRequestHandler):
             return self._json(200, moves())
         if path == "/api/log":
             return self._json(200, {"lines": core.log_tail(80)})
+        if path == "/api/chart":
+            from urllib.parse import parse_qs
+            q = parse_qs(self.path.split("?", 1)[1] if "?" in self.path else "")
+            ticker = (q.get("ticker") or [""])[0].strip().upper()
+            tf = (q.get("tf") or ["1h"])[0].strip().lower()
+            if not ticker or len(ticker) > 10 or not all(c.isalnum() or c in ".-" for c in ticker):
+                return self._json(400, {"error": "Enter a ticker, e.g. SOXX."})
+            try:
+                return self._json(200, core.load_chart(ticker, tf, CONFIG_FILE))
+            except ValueError as exc:
+                return self._json(400, {"error": str(exc)})
+            except Exception as exc:                  # data source down, unknown ticker, ...
+                return self._json(502, {"error": f"Couldn't load {ticker} {tf}: {type(exc).__name__}: {exc}"[:300]})
         if path == "/api/ping":
             return self._json(200, {"app": "etf-scanner-web"})
         self._send(404, b"Not found", "text/plain")

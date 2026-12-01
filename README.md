@@ -530,8 +530,13 @@ not reachable from other machines, that reads the same `state/` files.
 
 - **Top row:** account value (with today's change), open P&L, cash, bearish 4h
   setups and signals. Account value and cash come from the Webull sync (section 6).
-- **Big chart:** the account value over time, or any ETF's last 120 hourly closes.
-  Click a chip or a card to switch. A setup's chart shows its stop and target.
+- **Big chart:** the account value over time, or any ETF as candles (15m, 1h, 2h,
+  4h, 1D) with Bollinger Bands, volume and RSI 7/14, StochRSI and MACD panels, plus
+  what the scanner sees on them: pattern lines with their targets and breakout
+  markers, the long channel / wedge, the latest swing setup with its stop and
+  target, open daily gaps and a 4h setup's stop and target. Bollinger, Indicators
+  and Drawings switch each layer off. Wheel zooms, drag pans, double-click resets.
+  Click a chip or a card to switch ETF.
 - **Bearish 4h setups:** one card per setup with entry, stop, target, the inverse
   fund, its size, and warnings when you hold the long fund or the ticker is weak.
 - **Watchlist:** every ETF, most active first, with a sparkline and which way each

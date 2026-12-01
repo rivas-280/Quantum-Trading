@@ -323,3 +323,164 @@ def scorecard_rows(rsi_mode: str = "lead", edges_file: Path = EDGES_FILE) -> tup
     rows.sort(key=lambda r: (VERDICT_ORDER.get(r["verdict"], 9), r["area"], r["tf"], r["rule"]))
     built = parse_time(t.get("built"))
     return rows, (f"{built:%a %b %d %H:%M}" if built else "")
+
+
+# ---------------------------------------------------------------- candle chart with indicators and drawings
+CHART_TFS = ("15m", "1h", "2h", "4h", "1d")
+CHART_BARS = {"15m": 220, "1h": 200, "2h": 180, "4h": 160, "1d": 200}
+_chart_cache: dict = {}
+
+
+def _series(values) -> list:
+    out = []
+    for v in values:
+        try:
+            f = float(v)
+        except (TypeError, ValueError):
+            f = float("nan")
+        out.append(round(f, 4) if math.isfinite(f) else None)
+    return out
+
+
+def chart_drawings(df, ind, offset: int, tf: str) -> dict:
+    """What the scanner sees on these candles, in the sent window's candle indexes:
+    pattern breakouts (their lines, target and the breakout candle), long channels and
+    wedges, swing setups (their zig-zag, target and stop), and unfilled daily gaps."""
+    import patterns as pt
+    import setups as su
+    import trendlines as tl
+    n = len(df)
+    out = {"lines": [], "hlines": [], "zones": [], "markers": []}
+
+    def keep(i) -> bool:
+        return i >= offset
+
+    def line(x0, y0, x1, y1, kind, label=""):
+        if x1 < offset:
+            return
+        if x0 < offset and x1 != x0:                 # clip to the window's first candle
+            y0 = y0 + (y1 - y0) * (offset - x0) / (x1 - x0)
+            x0 = offset
+        out["lines"].append({"x0": int(x0) - offset, "y0": round(float(y0), 4), "x1": int(x1) - offset,
+                             "y1": round(float(y1), 4), "kind": kind, "label": label})
+
+    try:
+        import pattern_alerts as pa
+        names = pa.PATTERN_NAMES
+        setup_names = pa.SETUP_NAMES
+    except Exception:
+        names, setup_names = {}, {}
+    try:
+        breaks = [e for e in pt.detect(df, start=max(40, offset)) if keep(e["i"])][-2:]
+    except Exception:
+        breaks = []
+    for e in breaks:
+        d = e["direction"]
+        name = names.get((e["kind"], d), e["kind"].replace("_", " "))
+        for ln in e.get("lines") or []:
+            line(*ln, kind="pattern")
+        out["markers"].append({"i": int(e["i"]) - offset, "dir": d, "label": name})
+        out["hlines"].append({"y": round(float(e["target"]), 4), "kind": "target", "label": f"{name} target",
+                              "from": int(e["i"]) - offset})
+    try:
+        structures = (tl.channels(df, top=1) + tl.wedges(df, top=1)) if n >= 60 else []
+    except Exception:
+        structures = []
+    for s in structures:
+        a = max(int(s["start"]), offset)
+        for side in ("upper", "lower"):
+            m, b = s[side]
+            line(a, m * a + b, n - 1, m * (n - 1) + b, kind="trend",
+                 label=s["kind"].replace("_", " ") if side == "upper" else "")
+    try:
+        found = [s for s in su.find(ind) if keep(int(s["i"]))][-1:]
+    except Exception:
+        found = []
+    h, lo = df["high"].to_numpy(float), df["low"].to_numpy(float)
+    for s in found:
+        lows_first = s["kind"] in ("higher_low", "hs_bottom")
+        if s.get("direction") == "short":
+            lows_first = not lows_first
+        pts = [(r, float(lo[r] if (k % 2 == 0) == lows_first else h[r])) for k, r in enumerate(s["refs"])]
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            line(x0, y0, x1, y1, kind="setup")
+        name = setup_names.get((s["kind"], s.get("leg")), s["kind"].replace("_", " "))
+        d = "bull" if s["direction"] == "long" else "bear"
+        out["markers"].append({"i": int(s["i"]) - offset, "dir": d, "label": name})
+        out["hlines"] += [{"y": round(float(s["target"]), 4), "kind": "target", "label": "setup target", "from": int(s["i"]) - offset},
+                          {"y": round(float(s["stop"]), 4), "kind": "stop", "label": "setup stop", "from": int(s["i"]) - offset}]
+    if tf == "1d":
+        try:
+            import gaps as gp
+            for g in gp.find(df):
+                if g["filled"] is None:
+                    out["zones"].append({"y0": round(float(g["bottom"]), 4), "y1": round(float(g["top"]), 4),
+                                         "from": max(int(g["i"]), offset) - offset, "label": f"open gap {g['dir']}"})
+        except Exception:
+            pass
+    out["markers"].sort(key=lambda m: m["i"])
+    return out
+
+
+def chart_payload(ticker: str, tf: str, bars, cfg: dict, source: str = "", note: str | None = None,
+                  show: int | None = None) -> dict:
+    """Candles, the scanner's indicators and drawings for the web chart (pure: bars in, JSON out)."""
+    import scan
+    ind = scan.compute_indicators(bars, cfg["indicators"])
+    n = len(ind)
+    offset = max(0, n - int(show or CHART_BARS.get(tf, 200)))
+    win = ind.iloc[offset:]
+    rsi_lengths = [int(x) for x in cfg["indicators"]["rsi"]["lengths"]]
+    verdict = None
+    if n >= scan.min_bars_needed(cfg["indicators"]):
+        v = scan.analyze(bars, cfg)
+        verdict = {"bull_met": v["bull"]["met"], "bear_met": v["bear"]["met"], "enabled": v["bull"]["enabled"],
+                   "bull_level": v["bull"]["level"], "bear_level": v["bear"]["level"],
+                   "bull_conditions": v["bull"]["conditions"], "bear_conditions": v["bear"]["conditions"]}
+    return {
+        "ticker": ticker, "tf": tf, "source": source, "note": note,
+        "t": [int(ts.timestamp()) for ts in win.index],
+        "o": _series(win["open"]), "h": _series(win["high"]), "l": _series(win["low"]), "c": _series(win["close"]),
+        "v": _series(win["volume"]) if "volume" in win else [],
+        "bb": {"u": _series(win["bb_upper"]), "m": _series(win["bb_mid"]), "l": _series(win["bb_lower"])},
+        "rsi": {str(k): _series(win[f"rsi{k}"]) for k in rsi_lengths if f"rsi{k}" in win},
+        "stoch": {"k": _series(win["stoch_k"]), "d": _series(win["stoch_d"])},
+        "macd": {"m": _series(win["macd"]), "s": _series(win["macd_signal"]), "h": _series(win["macd_hist"])},
+        "verdict": verdict,
+        "drawings": chart_drawings(bars, ind, offset, tf),
+    }
+
+
+def load_chart(ticker: str, tf: str, config_file: Path = CONFIG_FILE, max_age: float = 60) -> dict:
+    """Download candles (the scanner's data source and its fallback) and build chart_payload. Cached a minute."""
+    ticker, tf = ticker.upper(), tf.lower()
+    if tf not in CHART_TFS:
+        raise ValueError(f"timeframe must be one of {', '.join(CHART_TFS)}")
+    hit = _chart_cache.get((ticker, tf))
+    if hit and time.time() - hit[0] < max_age:
+        return hit[1]
+    import scan
+    cfg = scan.load_config(config_file)
+    data_cfg = dict(cfg["data"])
+    note = None
+
+    def fetch(dc):
+        session = None
+        if dc.get("source", "yfinance") == "yahoo":
+            import requests
+            session = requests.Session()
+        return scan.load_bars(ticker, [tf], dc, session)[tf]
+    try:
+        bars = fetch(data_cfg)
+    except Exception as exc:
+        fallback = data_cfg.get("fallback_source")
+        if data_cfg.get("source") not in ("webull", "alpaca") or not fallback:
+            raise
+        note = f"{str(data_cfg.get('source', '')).title()} unavailable ({exc}); showing {fallback} data"
+        data_cfg["source"] = fallback
+        bars = fetch(data_cfg)
+    if bars is None or bars.empty:
+        raise RuntimeError(f"no {tf} data for {ticker}")
+    out = chart_payload(ticker, tf, bars, cfg, source=str(data_cfg.get("source", "")), note=note)
+    _chart_cache[(ticker, tf)] = (time.time(), out)
+    return out
