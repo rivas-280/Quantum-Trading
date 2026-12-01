@@ -442,7 +442,7 @@ def test_end_to_end_csv(tmp_path, cfg, monkeypatch, capsys):
                        "low": close * 0.998, "close": close, "volume": 1000})
     df.to_csv(tmp_path / "SPY.csv", index=False)
 
-    cfg["data"].update(source="csv", csv_dir=str(tmp_path))
+    cfg["data"].update(source="csv", csv_dir=str(tmp_path), source_schedule=[])   # CSV all day, whatever the clock
     cfg_path = tmp_path / "config.yaml"
     cfg_path.write_text(json.dumps(cfg))  # JSON is valid YAML
     monkeypatch.setattr(scan, "STATE_FILE", tmp_path / "state.json")
@@ -1140,14 +1140,14 @@ def test_entry_check_ignores_the_forming_candle(cfg):
 
 
 def test_check_cli(cfg, monkeypatch, capsys):
-    monkeypatch.setattr(scan, "_check_bars", lambda c, u: (fourh_bars(fall=True), "yfinance", None))
+    monkeypatch.setattr(scan, "_check_bars", lambda c, u, now=None: (fourh_bars(fall=True), "yfinance", None))
     monkeypatch.setattr(scan, "drop_forming_bar", lambda df, tf, now, *a: df)
     assert scan.main(["--check", "SOXL,soxs"]) == 0
     out = capsys.readouterr().out
     assert "✅ SOXL" in out and "⚠️ SOXS" in out
     assert scan.main(["--check", "SOXL", "--json"]) == 0
     assert json.loads(capsys.readouterr().out)[0]["verdict"] == "with"
-    monkeypatch.setattr(scan, "_check_bars", lambda c, u: (_ for _ in ()).throw(RuntimeError("no data")))
+    monkeypatch.setattr(scan, "_check_bars", lambda c, u, now=None: (_ for _ in ()).throw(RuntimeError("no data")))
     assert scan.main(["--check", "SOXL"]) == 1 and "check failed: RuntimeError: no data" in capsys.readouterr().out
 
 
@@ -1158,7 +1158,7 @@ def test_dashboard_check_box(cfg, tmp_path, monkeypatch):
         monkeypatch.setattr(dashboard, name, tmp_path / f"{name.lower()}.json")
     monkeypatch.setattr(dashboard, "task_state", lambda: None)
     now = dt.datetime(2026, 11, 6, 17, 0, tzinfo=ET)
-    monkeypatch.setattr(scan, "_check_bars", lambda c, u: (fourh_bars(fall=True), "yfinance", None))
+    monkeypatch.setattr(scan, "_check_bars", lambda c, u, now=None: (fourh_bars(fall=True), "yfinance", None))
     real = scan.entry_check
     monkeypatch.setattr(scan, "entry_check", lambda c, t, *a, **k: real(c, t, now))
     try:
@@ -2435,3 +2435,31 @@ def test_alpaca_outage_and_recovery_posted_once(cfg, tmp_path, monkeypatch):
     assert scan.update_status(t, cfg, down) == []
     back = scan.update_status(t, cfg, up)
     assert len(back) == 1 and "Alpaca data is back" in back[0]
+
+
+def test_source_schedule_premarket_alpaca_then_webull(cfg, monkeypatch):
+    d = cfg["data"]
+    assert d["source"] == "webull" and d["source_schedule"] == [{"from": "04:00", "to": "09:30", "source": "alpaca"},
+                                                                {"from": "16:00", "to": "20:00", "source": "alpaca"}]
+    at = lambda h, m: dt.datetime(2026, 12, 1, h, m, tzinfo=ET)
+    hours = ((4, 0), (8, 15), (9, 29), (9, 30), (12, 0), (15, 59), (16, 0), (17, 0), (19, 59), (20, 0), (3, 59))
+    assert [scan.scheduled_source(d, at(*hm)) for hm in hours] == \
+        ["alpaca", "alpaca", "alpaca", "webull", "webull", "webull", "alpaca", "alpaca", "alpaca", "webull", "webull"]
+    assert scan.scheduled_source(d, dt.datetime(2026, 12, 1, 14, 0, tzinfo=dt.timezone.utc)) == "alpaca"   # 09:00 ET
+    unquoted = {**d, "source_schedule": [{"from": 240, "to": 570, "source": "alpaca"}]}      # YAML's 04:00 / 09:30
+    assert scan.scheduled_source(unquoted, at(9, 0)) == "alpaca" and scan.scheduled_source(unquoted, at(9, 30)) == "webull"
+    broken = {**d, "source_schedule": [{"from": "nine", "to": "10:00", "source": "alpaca"}, {"to": "x"}]}
+    assert scan.scheduled_source(broken, at(9, 0)) == "webull"                               # bad entries ignored
+    # the scan itself asks the scheduled source
+    asked = []
+    monkeypatch.setitem(scan.PRIMARY_SOURCES, "alpaca",
+                        ("Alpaca", lambda t, tfs, dc: asked.append(("alpaca", dc["source"])) or (None, "no key")))
+    monkeypatch.setitem(scan.PRIMARY_SOURCES, "webull",
+                        ("Webull", lambda t, tfs, dc: asked.append(("webull", dc["source"])) or (None, "login")))
+    monkeypatch.setattr(scan, "load_bars", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("offline")))
+    cfg["multi_timeframe_short"]["enabled"] = False
+    early = scan.run_scan(cfg, {"SPY"}, at(8, 15))
+    late = scan.run_scan(cfg, {"SPY"}, at(10, 0))
+    assert asked == [("alpaca", "alpaca"), ("webull", "webull")]
+    assert early["requested_source"] == "alpaca" and late["requested_source"] == "webull"
+    assert early["source"] == late["source"] == "yfinance"                                   # both fell back

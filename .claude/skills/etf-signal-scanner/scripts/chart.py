@@ -144,9 +144,9 @@ def load_chart(ticker: str, tf: str) -> dict:
         bars = fetch(data_cfg)
     except Exception as exc:
         fallback = data_cfg.get("fallback_source")
-        if data_cfg.get("source") != "webull" or not fallback:
+        if data_cfg.get("source") not in ("webull", "alpaca") or not fallback:
             raise
-        note = f"Webull unavailable ({exc}); showing {fallback} data"
+        note = f"{data_cfg.get('source', '').title()} unavailable ({exc}); showing {fallback} data"
         data_cfg["source"] = fallback
         bars = fetch(data_cfg)
     if bars is None or bars.empty:

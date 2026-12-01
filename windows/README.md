@@ -76,8 +76,10 @@ keys work for market data:
    ```
    Paste the **Key ID**, then the **Secret Key** (it isn't shown as you paste). It
    tests them and saves them in `alpaca_credentials.yaml` (git-ignored) only if they work.
-3. In `.claude\skills\etf-signal-scanner\config.yaml` set `source: alpaca` under
-   `data:`, then press **Restart** in the dashboard.
+3. Press **Restart** in the dashboard. `config.yaml` already uses Alpaca for the
+   pre-market (04:00-09:30 ET) and after-hours (16:00-20:00), and Webull for
+   09:30-16:00 (`data.source_schedule`). Without saved Alpaca keys those hours
+   fall back to Yahoo Finance, and Slack says so once.
 
 The free plan offers two feeds (`data.alpaca_feed`): `iex` (the default) is real time
 but only counts trades on the IEX exchange, so prices track the market closely while

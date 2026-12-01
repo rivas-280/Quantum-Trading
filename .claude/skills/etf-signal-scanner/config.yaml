@@ -23,9 +23,17 @@ data:
   #          1h/2h/3h/4h are built from its 30-minute bars, anchored like the others)
   # yfinance | yahoo (direct HTTP, often rate-limited) | csv
   source: webull
-  # If Webull data fails (login needs approval, not subscribed, outage), scan with this
+  # If the scheduled source fails (Webull login needs approval, no Alpaca key, outage), scan with this
   # instead and post a one-time Slack notice. Remove the line to skip the scan instead.
   fallback_source: yfinance
+  # A different source for part of the day (Eastern time, from <= time < to); the
+  # rest of the day uses `source`. Here: Alpaca (IEX feed, free and real time) for
+  # pre-market and after-hours, Webull for 09:30-16:00. IEX only trades 08:00-17:00,
+  # so scans from 04:00-08:00 and 17:00-20:00 see no new candles. Remove the list
+  # to use `source` all day.
+  source_schedule:
+    - {from: "04:00", to: "09:30", source: alpaca}
+    - {from: "16:00", to: "20:00", source: alpaca}
   webull_bars: 600       # candles requested per timeframe from Webull (max 1200)
   # Alpaca feed: iex = free, real time, IEX exchange only (prices track the market,
   # volume is a small share); delayed_sip = free, all exchanges, 15 min late;

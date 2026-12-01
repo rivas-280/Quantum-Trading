@@ -664,6 +664,32 @@ def prefetch_alpaca(tickers: list[str], timeframes: list[str], data_cfg: dict) -
         return None, f"{type(exc).__name__}: {exc}"
 
 
+def _clock(v) -> dt.time:
+    """'09:30' -> 09:30. YAML reads an unquoted 09:30 as 570 (base 60), i.e. minutes."""
+    if isinstance(v, int):
+        return dt.time(v // 60, v % 60)
+    h, m = str(v).strip().split(":")
+    return dt.time(int(h), int(m))
+
+
+def scheduled_source(data_cfg: dict, now: dt.datetime) -> str:
+    """data.source, or the data.source_schedule entry whose ET window [from, to) holds `now`,
+    e.g. Alpaca for the pre-market and the default (Webull) for the rest of the day."""
+    t = now.astimezone(ET).time()
+    for entry in data_cfg.get("source_schedule") or []:
+        try:
+            lo, hi, src = _clock(entry["from"]), _clock(entry["to"]), str(entry["source"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if lo <= t < hi:
+            return src
+    return data_cfg.get("source", "yfinance")
+
+
+def data_for(data_cfg: dict, now: dt.datetime) -> dict:
+    return {**data_cfg, "source": scheduled_source(data_cfg, now)}
+
+
 PRIMARY_SOURCES = {"webull": ("Webull", prefetch_webull), "alpaca": ("Alpaca", prefetch_alpaca)}
 SOURCE_LABELS = {"webull": "Webull", "alpaca": "Alpaca", "yfinance": "Yahoo Finance", "yahoo": "Yahoo Finance",
                  "csv": "CSV files"}
@@ -765,7 +791,7 @@ def vix_gate(cfg: dict) -> tuple[float | None, str | None]:
 
 
 def run_scan(cfg: dict, only: set[str] | None, now: dt.datetime) -> dict:
-    data_cfg = cfg["data"]
+    data_cfg = data_for(cfg["data"], now)          # e.g. Alpaca before 09:30, Webull after
     timeframes = configured_timeframes(data_cfg)
     need = min_bars_needed(cfg["indicators"])
     closed_only = bool(data_cfg.get("closed_bars_only", False))
@@ -2060,9 +2086,9 @@ def resolve_fund(cfg: dict, ticker: str) -> dict:
             "label": "not in your ETF list, checked as buying it outright", "known": False}
 
 
-def _check_bars(cfg: dict, underlying: str) -> tuple[pd.DataFrame, str, str | None]:
+def _check_bars(cfg: dict, underlying: str, now: dt.datetime | None = None) -> tuple[pd.DataFrame, str, str | None]:
     """Regular-hours 4h candles for the check, falling back like the scanner does."""
-    data_cfg = dict(cfg["data"], include_prepost=False)
+    data_cfg = dict(data_for(cfg["data"], now or dt.datetime.now(tz=ET)), include_prepost=False)
     session = None
     if data_cfg.get("source", "yfinance") == "yahoo":
         import requests
@@ -2093,7 +2119,7 @@ def entry_check(cfg: dict, ticker: str, now: dt.datetime | None = None,
     f = resolve_fund(cfg, ticker)
     source, note = (cfg["data"].get("source", "yfinance"), None)
     if bars is None:
-        bars, source, note = _check_bars(cfg, f["underlying"])
+        bars, source, note = _check_bars(cfg, f["underlying"], now)
     bars = clean_bars(bars) if not bars.empty else bars
     closed = drop_forming_bar(bars, CHECK_TF, now)
     if len(closed) < min_bars_needed(cfg["indicators"]):
@@ -2188,8 +2214,8 @@ def read_positions() -> list[dict]:
 
 def latest_price(cfg: dict, ticker: str) -> tuple[float, str, str]:
     """(last price, time of that price ISO, source), extended hours included,
-    using the configured data source with the usual Webull fallback."""
-    data_cfg = dict(cfg["data"], include_prepost=True)
+    using the source scheduled for now with the usual fallback."""
+    data_cfg = dict(data_for(cfg["data"], dt.datetime.now(tz=ET)), include_prepost=True)
 
     def from_source(source):
         if source == "webull":
@@ -2789,6 +2815,7 @@ def main(argv=None) -> int:
         cfg["data"]["timeframes"] = args.timeframes
     if args.source:
         cfg["data"]["source"] = args.source
+        cfg["data"]["source_schedule"] = []      # --source means this source all day
 
     if args.test_slack:
         url = webhook_url()

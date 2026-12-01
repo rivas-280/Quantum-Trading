@@ -349,6 +349,12 @@ It's a filter to avoid fighting the 4h chart, not a buy signal.
 | **Yahoo via yfinance** | fallback (`fallback_source`), VIX, backtests | No key. If Webull or Alpaca fails, the scan uses Yahoo and Slack gets a one-time notice. |
 | Yahoo direct HTTP / CSV | optional | `source: yahoo` (often rate-limited) or `source: csv` (files in `data/`) |
 
+**By time of day** (`data.source_schedule`): Alpaca's IEX feed covers pre-market
+(04:00–09:30 ET) and after-hours (16:00–20:00); Webull covers 09:30–16:00. Each scan
+uses one source for all its candles. IEX only trades 08:00–17:00, so scans from
+04:00–08:00 and 17:00–20:00 see no new candles. Remove the list to use
+`data.source` all day.
+
 Session handling:
 
 - With `include_prepost: true`, intraday candles cover 04:00-20:00 ET, aligned
@@ -484,6 +490,7 @@ scheduled task. The main settings:
 | `interval_minutes` | 15 | minutes between scans |
 | `market_hours_only` | true | skip scans outside 04:00-20:00 ET (09:30-16:00 without extended hours) |
 | `data.source` / `fallback_source` | webull / yfinance | where candles come from |
+| `data.source_schedule` | Alpaca 04:00–09:30 and 16:00–20:00 | a different source for part of the day (ET) |
 | `data.alpaca_feed` / `alpaca_history_days` | iex / 120 and 730 days | Alpaca feed and how much history each scan downloads |
 | `data.timeframes` | `[1h, 2h, 4h, 1d]` | charts for the long rules |
 | `data.include_prepost` | true | include pre-market and after-hours candles |
