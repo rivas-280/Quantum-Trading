@@ -92,6 +92,32 @@ rules:
   # remembered this long, so if it comes straight back it isn't alerted again.
   clear_after_minutes: 60
 
+# ---------------------------------------------------------------- backtested setups
+# Setups that beat random entries in scripts/backtest.py (Dec 2026 run, see
+# /backtest findings). Judged on regular-hours bars anchored at 09:30, once the
+# bar has CLOSED (the 4h bars close at 13:30 and 16:00 ET), exactly as tested.
+setups:
+  bear_4h:
+    enabled: true
+    timeframe: 4h
+    min_conditions: 3                        # of the 4 bearish conditions above
+    confirm_any: [red_candle, band_rejection]  # bar closed red, and/or wicked above the upper band and closed inside
+    # Trade plan, on the underlying (inverse funds move roughly leverage x this).
+    stop_pct: 3.0       # p75 adverse move in the backtest; tighter stops got hit often
+    target_pct: 1.6     # median best move within the holding period
+    hold_days: 2        # exit at the close of the 2nd trading day if neither is hit
+    # The setup lost money on these in the backtest; alerts still post, with a warning.
+    weak_tickers: [QQQ, XLK, XLY, XBI, GDX, GLD, INDA, IWM, SPY]
+    track_record: {win_rate: 0.62, random_win_rate: 0.51, avg_move: 0.0085, period: "4h backtest, Dec 2024-Dec 2026"}
+
+# Position sizing shown in alerts: the position is sized so that hitting the
+# stop loses risk_per_trade_pct of the account. account_value (USD) adds dollar
+# amounts; it will come from Webull once positions are connected.
+risk:
+  risk_per_trade_pct: 1.0
+  max_position_pct: 25
+  account_value: null
+
 # ---------------------------------------------------------------- Slack alerts
 # When a timeframe newly triggers at one of `levels`, the scan output includes
 # ready-to-send `notify` messages (one per ticker, showing every timeframe) and
@@ -101,6 +127,9 @@ slack:
   channel_id: C0CF5LJJTTP            # #etf-scanner, Ethereal Exchange workspace
   channel_name: "#etf-scanner"
   levels: [SIGNAL]                   # add WATCH to also post new near-misses
+  # Bearish SIGNAL/WATCH alerts showed no edge in the backtest, so only the
+  # backtested bearish setup above is posted. true = post them as well.
+  post_bearish_signals: false
   # Also post when the scanner stops for the day (first skipped scan after the
   # session ends) and when market data stops / resumes downloading.
   status_messages: true

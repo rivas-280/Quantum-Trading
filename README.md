@@ -13,7 +13,15 @@ shows all four.
 | Bullish | < 30 | %K & %D < 30 | MACD about to cross **above** signal | candle pierces lower band | leveraged (SOXL 3x, TQQQ 3x, …) |
 | Bearish | > 70 | %K & %D > 70 | MACD about to cross **below** signal | candle pierces upper band | inverse leveraged (SOXS 3x, SQQQ 3x, …) |
 
-All 4 = **SIGNAL**, 3 of 4 = **WATCH**. The default universe has 30 underlyings
+All 4 = **SIGNAL**, 3 of 4 = **WATCH**.
+
+**Down moves:** a backtest (`scripts/backtest.py`, Dec 2026) found no edge in the
+bearish 4/4 SIGNAL, but did find one in a **4h bearish setup**: 3 of 4 conditions
+on a closed regular-hours 4h bar that also closed red or wicked above the upper
+band and closed back inside. That setup is what posts bearish alerts to Slack, as
+a trade plan: inverse fund, entry, stop (+3% on the underlying), target (-1.6%),
+2-day time exit, position size for 1% account risk, and the backtest's win rate.
+Tune it under `setups:` and `risk:` in the config. The default universe has 30 underlyings
 (SPY, QQQ, IWM, DIA, SOXX, XLK, XLF, XLE, XBI, TLT, GLD, GDX, USO, UNG, FXI, …),
 each mapped to its leveraged and inverse leveraged funds and their multiples.
 
@@ -44,9 +52,9 @@ alert is tagged **NEW** or ongoing so repeat runs only call out what changed.
 
 ### Slack alerts
 
-When a timeframe newly hits SIGNAL during a Claude-run scan, the skill posts
-the ticker's full 1h/2h/4h/D table to `#etf-scanner` in the Ethereal Exchange
-workspace through the Slack connector. Ongoing signals aren't re-posted. It also posts when the scanner stops for the
+When the backtested 4h bearish setup fires, or a timeframe newly hits a bullish
+SIGNAL, the scanner posts to `#etf-scanner` in the Ethereal Exchange workspace
+(the setup as a trade plan, a SIGNAL with the ticker's full 1h/2h/4h/D table). Ongoing signals aren't re-posted. It also posts when the scanner stops for the
 day (with the time scans resume), when market data stops downloading and when it
 comes back, and when you stop the loop with `/etf-signal-scanner stop`. Change the
 channel, add `WATCH` alerts, or turn it off under `slack:` in the config.

@@ -303,6 +303,8 @@ def test_end_to_end_csv(tmp_path, cfg, monkeypatch, capsys):
     assert res["timeframes"]["4h"]["bars"] == 2 * 110 and res["timeframes"]["1d"]["bars"] == 110
     assert [e["ticker"] for e in res["trade_bull"]] == ["SPXL", "UPRO", "SSO"]
     assert all(0 <= r["indicators"]["rsi7"] <= 100 for r in res["timeframes"].values())
+    assert res["setup"]["timeframe"] == "4h" and res["setup"]["bar"].endswith(("13:30:00-04:00", "13:30:00-05:00",
+                                                                             "09:30:00-04:00", "09:30:00-05:00"))
 
     assert scan.main(["--config", str(cfg_path), "--tickers", "SPY", "--force", "--all"]) == 0
     assert "ETF Signal Scan" in capsys.readouterr().out
@@ -516,3 +518,115 @@ def test_lifecycle_and_announce(cfg, monkeypatch, tmp_path, capsys):
     monkeypatch.delenv("SLACK_WEBHOOK_URL")
     monkeypatch.setattr(scan, "WEBHOOK_FILE", tmp_path / "none.txt")
     assert scan.main(["--test-slack"]) == 2
+
+
+# ---------------------------------------------------------------- backtested bearish setup
+
+def bear_frame(**overrides):
+    """30 bars with RSI/StochRSI overbought, MACD rolling over, last bar wicking above the band."""
+    cols = dict(rsi7=[80.0], rsi14=[75.0], stoch_k=[95.0], stoch_d=[90.0],
+                macd_hist=[0.9, 0.6, 0.3, 0.1], high=[106.0], open=[104.0], close=[103.0])
+    cols.update(overrides)
+    return frame(n=30, **cols)
+
+
+def patched_setup(monkeypatch, df):
+    monkeypatch.setattr(scan, "compute_indicators", lambda bars, ind_cfg: df)
+    df.index = pd.date_range("2026-11-02 09:30", periods=len(df), freq="4h", tz=ET)
+
+
+def test_setup_needs_three_conditions_and_a_confirmation(cfg, monkeypatch):
+    scfg = scan.setup_config(cfg)
+    df = bear_frame()
+    patched_setup(monkeypatch, df)
+    st = scan.evaluate_setup(df, cfg, scfg)
+    assert st["triggered"] and st["met"] == 4 and st["confirmations"] == ["red_candle", "band_rejection"]
+
+    df = bear_frame(open=[102.0], close=[103.0], high=[103.5])        # green, no band touch
+    patched_setup(monkeypatch, df)
+    assert not scan.evaluate_setup(df, cfg, scfg)["triggered"]
+
+    df = bear_frame(stoch_k=[50.0], stoch_d=[50.0])                    # 3/4 + confirmation
+    patched_setup(monkeypatch, df)
+    st = scan.evaluate_setup(df, cfg, scfg)
+    assert st["triggered"] and st["met"] == 3
+
+    df = bear_frame(stoch_k=[50.0], stoch_d=[50.0], rsi7=[50.0], rsi14=[50.0])   # only 2/4
+    patched_setup(monkeypatch, df)
+    assert not scan.evaluate_setup(df, cfg, scfg)["triggered"]
+
+
+def test_trade_plan_math(cfg):
+    scfg = scan.setup_config(cfg)
+    funds = [{"ticker": "SDS", "leverage": -2.0}, {"ticker": "SPXS", "leverage": -3.0}]
+    plan = scan.trade_plan("XLE", {"close": 100.0}, funds, scfg, {"risk_per_trade_pct": 1.0, "max_position_pct": 25,
+                                                                   "account_value": 50_000})
+    assert plan["stop"] == 103.0 and plan["target"] == 98.4 and plan["weak"] is False
+    lead = plan["legs"][0]
+    assert lead["ticker"] == "SPXS"                                    # highest leverage first
+    assert lead["stop_loss_pct"] == pytest.approx(0.09) and lead["target_gain_pct"] == pytest.approx(0.048)
+    assert lead["position_pct"] == pytest.approx(0.01 / 0.09) and lead["position_usd"] == pytest.approx(5555.56)
+    assert plan["legs"][1]["position_pct"] == pytest.approx(0.01 / 0.06)
+    tiny_stop = dict(scfg, stop_pct=0.5)
+    assert scan.trade_plan("XLE", {"close": 100.0}, funds, tiny_stop, {})["legs"][0]["position_pct"] == 0.25  # capped
+    assert scan.trade_plan("QQQ", {"close": 1.0}, [], scfg, {})["weak"] is True
+
+
+def setup_scan(bar="2026-11-05T13:30:00-05:00", triggered=True, bear_level=None):
+    s = scan_with({"4h": (None, 0)}, ticker="XLE")
+    res = s["results"][0]
+    res["name"] = "Energy"
+    res["trade_bear"] = [{"ticker": "ERY", "leverage": -2.0, "type": "inverse leveraged"}]
+    if bear_level:
+        res["timeframes"]["4h"]["bear"] = dict(res["timeframes"]["4h"]["bull"], level=bear_level)
+        res["timeframes"]["4h"]["bull"] = dict(res["timeframes"]["4h"]["bull"], level=None, met=0)
+    res["setup"] = {"triggered": triggered, "timeframe": "4h", "bar": bar, "met": 3, "enabled": 4,
+                    "conditions": {"rsi": True, "stochrsi": True, "macd": False, "bollinger": True},
+                    "confirmations": ["red_candle"], "close": 92.10, "high": 92.6,
+                    "indicators": {"rsi7": 74.0, "rsi14": 71.0, "stoch_k": 88.0, "stoch_d": 85.0, "bb_upper": 92.5}}
+    return s
+
+
+def test_setup_alert_is_actionable_and_posted_once_per_bar(cfg, tmp_path, monkeypatch):
+    monkeypatch.setattr(scan, "STATE_FILE", tmp_path / "state.json")
+    s = setup_scan()
+    scan.apply_state(s, cfg, True, dt.datetime(2026, 11, 5, 16, 0, tzinfo=ET))
+    note = scan.build_notification(s, cfg)
+    assert note["count"] == 1
+    msg = note["messages"][0]
+    for text in ("BEARISH 4h setup: XLE", "$92.10 at the Thu 13:30 bar close", "ERY (2x inverse)",
+                 "near $92.10", "above $94.86 (+3.0%)", "-6.0% on ERY", "$90.63 (-1.6%)", "+3.2% on ERY",
+                 "after 2 trading days", "ERY ≈ 17% of the account", "62% of these setups", "random: 51%",
+                 "3/4 bearish conditions (RSI, StochRSI, upper band)", "closed red"):
+        assert text in msg, text
+    assert "Weak ticker" not in msg
+
+    s = setup_scan()                                                    # same bar again: not re-posted
+    scan.apply_state(s, cfg, True, dt.datetime(2026, 11, 5, 16, 15, tzinfo=ET))
+    assert scan.build_notification(s, cfg) is None
+    s = setup_scan(bar="2026-11-06T09:30:00-05:00")                     # next bar triggers: new
+    scan.apply_state(s, cfg, True, dt.datetime(2026, 11, 6, 13, 30, tzinfo=ET))
+    assert scan.build_notification(s, cfg)["count"] == 1
+
+
+def test_bearish_signals_are_not_posted_unless_enabled(cfg, tmp_path, monkeypatch):
+    monkeypatch.setattr(scan, "STATE_FILE", tmp_path / "state.json")
+    s = setup_scan(triggered=False, bear_level="SIGNAL")
+    scan.apply_state(s, cfg, True, dt.datetime(2026, 11, 5, 16, 0, tzinfo=ET))
+    assert s["alerts"][0]["direction"] == "bear" and s["setups"] == []
+    assert scan.build_notification(s, cfg) is None
+    cfg["slack"]["post_bearish_signals"] = True
+    monkeypatch.setattr(scan, "STATE_FILE", tmp_path / "state2.json")
+    s = setup_scan(triggered=False, bear_level="SIGNAL")
+    scan.apply_state(s, cfg, True, dt.datetime(2026, 11, 5, 16, 0, tzinfo=ET))
+    assert "BEARISH SIGNAL: XLE" in scan.build_notification(s, cfg)["messages"][0]
+
+
+def test_weak_ticker_warning(cfg, tmp_path, monkeypatch):
+    monkeypatch.setattr(scan, "STATE_FILE", tmp_path / "state.json")
+    s = setup_scan()
+    s["results"][0]["ticker"] = "QQQ"
+    scan.apply_state(s, cfg, True, dt.datetime(2026, 11, 5, 16, 0, tzinfo=ET))
+    assert "Weak ticker" in scan.setup_message(s["setups"][0], cfg)
+    s.update(scanned_at="2026-11-05T16:00:00-05:00", tickers_scanned=1, errors=[])
+    assert "QQQ" in scan.format_text(s, cfg, False) and "(weak ticker)" in scan.format_text(s, cfg, False)

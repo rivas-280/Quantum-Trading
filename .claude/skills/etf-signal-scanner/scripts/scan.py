@@ -550,8 +550,17 @@ def configured_timeframes(data_cfg: dict) -> list[str]:
     return list(dict.fromkeys(tfs))
 
 
-def load_bars(ticker: str, timeframes: list[str], data_cfg: dict, session) -> dict[str, pd.DataFrame]:
-    """Download each needed interval once and build every timeframe from it."""
+def regular_hours(df: pd.DataFrame) -> pd.DataFrame:
+    t = df.index.time
+    return df[(t >= SESSION_OPEN) & (t < SESSION_CLOSE)]
+
+
+def load_bars(ticker: str, timeframes: list[str], data_cfg: dict, session,
+              setup_minutes: int | None = None) -> dict[str, pd.DataFrame]:
+    """Download each needed interval once and build every timeframe from it.
+
+    With `setup_minutes`, also returns "_setup": regular-hours bars of that
+    length anchored at 09:30, the bars the backtested setups were tested on."""
     source = data_cfg.get("source", "yfinance")
     prepost = bool(data_cfg.get("include_prepost", False))
     ranges = data_cfg.get("history_range", "auto")
@@ -559,13 +568,14 @@ def load_bars(ticker: str, timeframes: list[str], data_cfg: dict, session) -> di
     if source == "csv":
         base = clean_bars(fetch_csv(ticker, (SKILL_DIR / data_cfg.get("csv_dir", "./data")).resolve()))
         if not prepost:   # keep only regular-hours bars
-            t = base.index.time
-            base = base[(t >= SESSION_OPEN) & (t < SESSION_CLOSE)]
-        return {tf: resample_session(base, TIMEFRAMES[tf][1], anchor) for tf in timeframes}
+            base = regular_hours(base)
+        out = {tf: resample_session(base, TIMEFRAMES[tf][1], anchor) for tf in timeframes}
+        if setup_minutes:
+            out["_setup"] = resample_session(regular_hours(base), setup_minutes, SESSION_OPEN)
+        return out
     downloads: dict[str, pd.DataFrame] = {}
-    out = {}
-    for tf in timeframes:
-        interval, minutes, derived = timeframe_plan(tf, data_cfg)
+
+    def download(interval: str) -> pd.DataFrame:
         if interval not in downloads:
             rng = AUTO_RANGE.get(interval, "1y") if ranges == "auto" else (
                 ranges.get(interval, AUTO_RANGE.get(interval, "1y")) if isinstance(ranges, dict) else ranges)
@@ -577,9 +587,70 @@ def load_bars(ticker: str, timeframes: list[str], data_cfg: dict, session) -> di
             else:
                 raise SystemExit(f"Unknown data source {source!r}")
             downloads[interval] = clean_bars(raw)
-        bars = downloads[interval]
+        return downloads[interval]
+
+    out = {}
+    for tf in timeframes:
+        interval, minutes, derived = timeframe_plan(tf, data_cfg)
+        bars = download(interval)
         out[tf] = resample_session(bars, minutes, anchor) if derived else bars
+    if setup_minutes:
+        # reuse an intraday download that divides the setup's bar length, else fetch 60m
+        base_iv = next((iv for iv in ("15m", "60m", "30m") if iv in downloads), "60m")
+        out["_setup"] = resample_session(regular_hours(download(base_iv)), setup_minutes, SESSION_OPEN)
     return out
+
+
+# =========================================================================
+# Backtested setups (see scripts/backtest.py and config.yaml -> setups)
+# =========================================================================
+
+def setup_config(cfg: dict) -> dict | None:
+    s = (cfg.get("setups") or {}).get("bear_4h") or {}
+    return s if s.get("enabled") else None
+
+
+def evaluate_setup(bars: pd.DataFrame, cfg: dict, scfg: dict) -> dict:
+    """Bearish setup on the last CLOSED bar: at least `min_conditions` of the
+    scanner's bearish conditions, confirmed by a red candle and/or a wick above
+    the upper band that closed back inside (whichever `confirm_any` lists)."""
+    ind = compute_indicators(bars, cfg["indicators"])
+    ev = evaluate_direction(ind, "bear", cfg)
+    last = ind.iloc[-1]
+    confirmations = []
+    if last["close"] < last["open"]:
+        confirmations.append("red_candle")
+    if last["high"] > last["bb_upper"] and last["close"] < last["bb_upper"]:
+        confirmations.append("band_rejection")
+    wanted = set(scfg.get("confirm_any") or ["red_candle", "band_rejection"])
+    triggered = ev["met"] >= int(scfg.get("min_conditions", 3)) and bool(wanted & set(confirmations))
+    return {"triggered": triggered, "bar": ind.index[-1].isoformat(), "met": ev["met"],
+            "enabled": ev["enabled"], "conditions": ev["conditions"], "macd": ev["details"].get("macd"),
+            "confirmations": [c for c in confirmations if c in wanted],
+            "close": _num(last["close"]), "high": _num(last["high"]),
+            "indicators": {k: _num(last[k]) for k in ("rsi7", "rsi14", "stoch_k", "stoch_d", "bb_upper")
+                           if k in ind.columns}}
+
+
+def trade_plan(ticker: str, setup: dict, funds: list[dict], scfg: dict, risk: dict) -> dict:
+    """Entry / stop / target on the underlying, translated to each inverse fund."""
+    entry = float(setup["close"])
+    stop_pct = float(scfg.get("stop_pct", 3.0)) / 100
+    target_pct = float(scfg.get("target_pct", 1.6)) / 100
+    risk_pct = float(risk.get("risk_per_trade_pct", 1.0)) / 100
+    cap = float(risk.get("max_position_pct", 25)) / 100
+    account = risk.get("account_value")
+    legs = []
+    for f in sorted(funds, key=lambda e: -abs(e.get("leverage") or 1)):
+        lev = abs(f.get("leverage") or 1)
+        size = min(cap, risk_pct / (lev * stop_pct))
+        legs.append({"ticker": f["ticker"], "leverage": lev, "stop_loss_pct": lev * stop_pct,
+                     "target_gain_pct": lev * target_pct, "position_pct": size,
+                     "position_usd": round(size * float(account), 2) if account else None})
+    return {"underlying": ticker, "entry": round(entry, 2),
+            "stop": round(entry * (1 + stop_pct), 2), "target": round(entry * (1 - target_pct), 2),
+            "stop_pct": stop_pct, "target_pct": target_pct, "hold_days": scfg.get("hold_days", 2),
+            "legs": legs, "weak": ticker in set(scfg.get("weak_tickers") or [])}
 
 
 def run_scan(cfg: dict, only: set[str] | None, now: dt.datetime) -> dict:
@@ -588,6 +659,8 @@ def run_scan(cfg: dict, only: set[str] | None, now: dt.datetime) -> dict:
     need = min_bars_needed(cfg["indicators"])
     closed_only = bool(data_cfg.get("closed_bars_only", False))
     session_close = session_hours(data_cfg)[1]
+    scfg = setup_config(cfg)
+    setup_tf = scfg.get("timeframe", "4h") if scfg else None
     session = None
     if data_cfg.get("source", "yfinance") == "yahoo":
         import requests
@@ -597,7 +670,8 @@ def run_scan(cfg: dict, only: set[str] | None, now: dt.datetime) -> dict:
     for target in build_targets(cfg, only):
         t = target["ticker"]
         try:
-            per_tf = load_bars(t, timeframes, data_cfg, session)
+            per_tf = load_bars(t, timeframes, data_cfg, session,
+                               TIMEFRAMES[setup_tf][1] if scfg and target["role"] == "underlying" else None)
         except Exception as exc:
             errors.append({"ticker": t, "error": f"{type(exc).__name__}: {exc}"})
             continue
@@ -617,8 +691,18 @@ def run_scan(cfg: dict, only: set[str] | None, now: dt.datetime) -> dict:
                 price = res["price"] if price is None or TIMEFRAMES[tf][1] < 1440 else price
             except Exception as exc:
                 errors.append({"ticker": t, "timeframe": tf, "error": f"{type(exc).__name__}: {exc}"})
+        setup = None
+        if "_setup" in per_tf:
+            try:
+                bars = drop_forming_bar(per_tf["_setup"], setup_tf, now, SESSION_CLOSE)
+                if len(bars) < need:
+                    raise RuntimeError(f"only {len(bars)} regular-hours {setup_tf} bars, need {need}")
+                setup = evaluate_setup(bars, cfg, scfg)
+                setup["timeframe"] = setup_tf
+            except Exception as exc:
+                errors.append({"ticker": t, "timeframe": f"{setup_tf} setup", "error": f"{type(exc).__name__}: {exc}"})
         if tf_results:
-            results.append({**target, "price": price, "timeframes": tf_results})
+            results.append({**target, "price": price, "timeframes": tf_results, "setup": setup})
 
     return {
         "scanned_at": now.astimezone(ET).isoformat(timespec="seconds"),
@@ -635,7 +719,7 @@ def run_scan(cfg: dict, only: set[str] | None, now: dt.datetime) -> dict:
 # Alerts / state
 # =========================================================================
 
-LEVEL_RANK = {"SIGNAL": 2, "WATCH": 1, None: 0}
+LEVEL_RANK = {"SETUP": 3, "SIGNAL": 2, "WATCH": 1, None: 0}
 
 
 def lean(res: dict) -> dict:
@@ -708,6 +792,19 @@ def apply_state(scan: dict, cfg: dict, use_state: bool, now: dt.datetime) -> Non
             cleared.append(key)
     alerts.sort(key=lambda a: (-LEVEL_RANK[a["level"]], not a["new"], -len(a["triggers"]), a["ticker"]))
     scan["alerts"] = alerts
+    scan["setups"] = []
+    scfg = setup_config(cfg)
+    for res in scan["results"]:
+        st = res.get("setup")
+        if not (scfg and st and st["triggered"]):
+            continue
+        key = f"{res['ticker']}:bear_setup:{st['timeframe']}"
+        prior = previous.get(key)
+        is_new = prior is None or prior.get("bar") != st["bar"]
+        active[key] = {"level": "SETUP", "bar": st["bar"], "last_seen": stamp,
+                       "first_seen": stamp if is_new else prior.get("first_seen", stamp)}
+        scan["setups"].append({"ticker": res["ticker"], "name": res["name"], "new": is_new, "setup": st,
+                               "plan": trade_plan(res["ticker"], st, res["trade_bear"], scfg, cfg.get("risk") or {})})
     scan["cleared"] = sorted(cleared)
     if use_state:
         STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
@@ -795,19 +892,72 @@ def alert_message(a: dict, cfg: dict, timeframes: list[str]) -> str:
                       "_Screening alert from the ETF signal scanner, not financial advice._"])
 
 
+_CONFIRM_TEXT = {"red_candle": "closed red", "band_rejection": "wicked above the upper band and closed back inside"}
+_COND_TEXT = {"rsi": "RSI", "stochrsi": "StochRSI", "macd": "MACD", "bollinger": "upper band"}
+
+
+def _pct(v: float, nd: int = 1) -> str:
+    return f"{v * 100:.{nd}f}%"
+
+
+def setup_message(item: dict, cfg: dict) -> str:
+    """Actionable Slack alert for a backtested bearish setup."""
+    st, plan = item["setup"], item["plan"]
+    scfg = setup_config(cfg) or {}
+    rec = scfg.get("track_record") or {}
+    u = item["ticker"]
+    bar = dt.datetime.fromisoformat(st["bar"]).astimezone(ET)
+    i = st["indicators"]
+    met = ", ".join(_COND_TEXT[k] for k, v in st["conditions"].items() if v)
+    lines = [f":chart_with_downwards_trend: **BEARISH {st['timeframe']} setup: {u}** ({item['name']}) · "
+             f"${plan['entry']:.2f} at the {bar:%a %H:%M} bar close"]
+    if not plan["legs"]:
+        lines.append("No inverse fund is mapped for this underlying; a short or puts would be the way to act on it.")
+    else:
+        lines.append("**Short via:** " + ", ".join(f"{leg['ticker']} ({leg['leverage']:g}x inverse)" for leg in plan["legs"]))
+        lead = plan["legs"][0]
+        size = f"{lead['ticker']} ≈ {_pct(lead['position_pct'], 0)} of the account"
+        if lead["position_usd"]:
+            size += f" (${lead['position_usd']:,.0f})"
+        lines += [
+            f"• **Entry:** at the next open, {u} near ${plan['entry']:.2f}. Skip it if {u} already opens below ${plan['target']:.2f}.",
+            f"• **Stop:** {u} trades above ${plan['stop']:.2f} (+{_pct(plan['stop_pct'])}), about -{_pct(lead['stop_loss_pct'])} on {lead['ticker']}.",
+            f"• **Target:** {u} ${plan['target']:.2f} (-{_pct(plan['target_pct'])}), about +{_pct(lead['target_gain_pct'])} on {lead['ticker']}. "
+            f"Otherwise exit after {plan['hold_days']} trading days.",
+            f"• **Size:** risking {(cfg.get('risk') or {}).get('risk_per_trade_pct', 1.0):g}% of the account, {size}.",
+        ]
+    if rec:
+        lines.append(f"• **Track record:** {_pct(rec['win_rate'], 0)} of these setups fell within {plan['hold_days']} days "
+                     f"(random: {_pct(rec['random_win_rate'], 0)}), average drop {_pct(rec['avg_move'], 2)} "
+                     f"(all tickers, {rec.get('period', 'backtest')}).")
+    lines.append(f"• **Why:** {st['met']}/{st['enabled']} bearish conditions ({met}); the bar "
+                 + " and ".join(_CONFIRM_TEXT[c] for c in st["confirmations"])
+                 + f". RSI 7/14 {_fmt(i.get('rsi7'))}/{_fmt(i.get('rsi14'))}, StochRSI {_fmt(i.get('stoch_k'))}/{_fmt(i.get('stoch_d'))}, "
+                 f"upper band ${_fmt(i.get('bb_upper'), 2)}.")
+    if plan["weak"]:
+        lines.append(f":warning: **Weak ticker:** this setup lost money on {u} in the backtest. Consider passing or going smaller.")
+    lines += ["", "_Trade idea from the ETF scanner, not financial advice. You decide and place any trade._"]
+    return "\n".join(lines)
+
+
 def build_notification(scan: dict, cfg: dict) -> dict | None:
-    """Slack messages (one per ticker) for alerts with a new trigger at slack.levels."""
+    """Slack messages: new backtested setups first, then alerts (one per ticker)
+    with a new trigger at slack.levels. Bearish SIGNAL/WATCH alerts are only
+    posted with slack.post_bearish_signals (the backtest found no edge in them)."""
     slack = cfg.get("slack") or {}
     if not slack.get("enabled") or not slack.get("channel_id"):
         return None
     levels = set(slack.get("levels") or ["SIGNAL"])
+    bear_ok = bool(slack.get("post_bearish_signals", False))
     fresh = [a for a in scan.get("alerts", [])
-             if any(a["triggers"][tf] in levels for tf in a["new_triggers"])]
-    if not fresh:
+             if (a["direction"] == "bull" or bear_ok)
+             and any(a["triggers"][tf] in levels for tf in a["new_triggers"])]
+    setups = [s for s in scan.get("setups", []) if s["new"]]
+    msgs = [setup_message(s, cfg) for s in setups] + [alert_message(a, cfg, scan["timeframes"]) for a in fresh]
+    if not msgs:
         return None
     return {"channel_id": slack["channel_id"], "channel_name": slack.get("channel_name"),
-            "count": len(fresh),
-            "messages": [alert_message(a, cfg, scan["timeframes"]) for a in fresh]}
+            "count": len(msgs), "messages": msgs}
 
 
 def format_text(scan: dict, cfg: dict, show_all: bool) -> str:
@@ -847,6 +997,17 @@ def format_text(scan: dict, cfg: dict, show_all: bool) -> str:
                     + " ".join(f"RSI{n} {_fmt(i.get(f'rsi{n}')):>5}" for n in rsi_lens)
                     + f"  K/D {_fmt(i.get('stoch_k')):>5}/{_fmt(i.get('stoch_d')):<5}"
                     f"  MACD {_macd_text(t['macd'], direction, True):<14} BB {_band_text(t, direction == 'bull'):<22} {_bar_label(t)}")
+        lines.append("")
+    if setup_config(cfg):
+        lines.append("== BACKTESTED BEARISH SETUPS  (regular-hours closed bars)")
+        if not scan.get("setups"):
+            lines.append("   (none)")
+        for item in scan.get("setups", []):
+            plan, st = item["plan"], item["setup"]
+            legs = ", ".join(f"{leg['ticker']} {leg['leverage']:g}x" for leg in plan["legs"]) or "(none mapped)"
+            lines.append(f" {'NEW' if item['new'] else '   '} {item['ticker']:<5} {st['timeframe']} {st['met']}/{st['enabled']} "
+                         f"+{'/'.join(st['confirmations'])}  entry {plan['entry']:.2f}  stop {plan['stop']:.2f}  "
+                         f"target {plan['target']:.2f}  via {legs}{'  (weak ticker)' if plan['weak'] else ''}")
         lines.append("")
     if scan.get("cleared"):
         lines.append("Cleared since last scan: " + ", ".join(scan["cleared"]))

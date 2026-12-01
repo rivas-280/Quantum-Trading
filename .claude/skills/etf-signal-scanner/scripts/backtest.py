@@ -147,6 +147,7 @@ def variants(ind: pd.DataFrame, cond: pd.DataFrame, direction: str, ctx: pd.Data
         "WATCH+ in uptrend (above daily 200 SMA)": watch & above_200,
         "WATCH+ with volume spike (>1.5x 20-bar avg)": watch & (ind["volume"] > 1.5 * vol_avg),
         "WATCH+ on a red candle": watch & red,
+        "WATCH+ on a red candle or band rejection (live alert rule)": watch & (red | rejected),
         "WATCH+ with upper-band rejection (wick above, close inside)": watch & rejected,
         "WATCH+ with daily also overbought (daily RSI14 > 65)": watch & (ctx["d_rsi14"] > 65),
         "RSI + MACD only": cond.get("rsi", False) & cond.get("macd", False),

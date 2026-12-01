@@ -63,6 +63,11 @@ thresholds, lengths, timeframes, the loop interval and the ticker universe
    - Ongoing alerts (`"new": false`) as one compact line, and `cleared` keys if any.
    - If there are no alerts: one line, e.g. "No setups on 30 ETFs (1h/2h/4h/D)."
    - Mention `errors` briefly (ticker, timeframe, reason) if present; do not retry them.
+   - **Backtested bearish setups** (`setups`, one per underlying whose last
+     closed regular-hours 4h bar triggered; `new` = first time for that bar):
+     list these before everything else. For each: ticker, the `plan` (entry,
+     stop, target, hold days, the inverse funds in `plan.legs` with their
+     position size as % of the account) and whether `plan.weak` is set.
    Keep looping reports short: a few lines unless something new fired.
 
 4. **Slack alert.** If the JSON's `notify` is not null, send each string in
@@ -76,9 +81,10 @@ thresholds, lengths, timeframes, the loop interval and the ticker universe
    on; do not retry or post elsewhere.
    Never post when the market is closed or when `notify` is null.
 
-5. Do not place trades or tell the user to buy anything. Present setups as
-   candidates to check; leveraged ETFs reset daily and decay, so mention it
-   once if the user seems to be holding positions overnight.
+5. Never place trades. Backtested setups come with a trade plan (entry, stop,
+   target, size) that the user may act on themselves; present SIGNAL/WATCH
+   alerts as candidates to check. Leveraged ETFs reset daily and decay, so
+   mention it once if the user seems to be holding positions overnight.
 
 ## Looping
 
@@ -125,6 +131,12 @@ edit `config.yaml` (it is commented) rather than the script. Useful knobs:
 - `rules.bollinger.mode`: `touch` (wick), `close`, or `cross`.
 - `scan_targets`: `underlying` (default), `leveraged`, or `both`.
 - `universe`: add or remove `{underlying, bull: {TICKER: leverage}, bear: {TICKER: -leverage}}` entries.
+- `setups.bear_4h`: the backtested bearish setup (4h, 3 of 4 conditions plus a
+  red candle or upper-band rejection, judged on the closed regular-hours bar),
+  its stop / target / hold, `weak_tickers` and `track_record`. Re-check these
+  numbers with `scripts/backtest.py` before changing them.
+- `risk.risk_per_trade_pct` / `max_position_pct` / `account_value`: position sizing in alerts.
+- `slack.post_bearish_signals`: also post bearish SIGNAL/WATCH alerts (default false).
 - `slack.status_messages`: post when the scanner stops for the day and when
   market data stops or resumes (default true).
 - `slack.channel_id` / `slack.levels` / `slack.enabled`: where Slack alerts go, which
