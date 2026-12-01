@@ -1403,6 +1403,176 @@ def lost_message(g: dict, cfg: dict, timeframes: list[str], now: dt.datetime) ->
                       "_★ = where the signal ended. Screening alert from the ETF signal scanner, not financial advice._"])
 
 
+# =========================================================================
+# Backtested 4h bearish setup (scripts/backtest_down_moves.py, Dec 2026)
+# =========================================================================
+# 3 of the 4 bearish conditions on the last *completed* regular-hours 4h candle
+# of the underlying (09:30-13:30 or 13:30-16:00 ET), confirmed by the candle
+# closing red and/or wicking above the upper band and closing back inside. Each
+# candle is checked once (shortly after 13:30 and 16:00) and posted as a trade
+# plan: inverse fund, entry, stop, target, time exit, size, track record.
+
+SETUP_STATE_FILE = SKILL_DIR / "state" / "bear_setups.json"
+SETUP_TF = "4h"
+_CONFIRM_TEXT = {"red_candle": "closed red", "band_rejection": "wicked above the upper band and closed back inside"}
+_COND_TEXT = {"rsi": "RSI", "stochrsi": "StochRSI", "macd": "MACD", "bollinger": "upper band"}
+
+
+def setup_config(cfg: dict) -> dict | None:
+    s = (cfg.get("setups") or {}).get("bear_4h") or {}
+    return s if s.get("enabled") else None
+
+
+def expected_setup_bar(now: dt.datetime) -> dt.datetime:
+    """Start of the latest regular-hours 4h candle that has closed by `now`."""
+    now = now.astimezone(ET)
+    day = now.date()
+    if is_trading_day(day) and now.time() >= SESSION_CLOSE:
+        return dt.datetime.combine(day, dt.time(13, 30), tzinfo=ET)
+    if is_trading_day(day) and now.time() >= dt.time(13, 30):
+        return dt.datetime.combine(day, SESSION_OPEN, tzinfo=ET)
+    day -= dt.timedelta(days=1)
+    while not is_trading_day(day):
+        day -= dt.timedelta(days=1)
+    return dt.datetime.combine(day, dt.time(13, 30), tzinfo=ET)
+
+
+def evaluate_setup(bars: pd.DataFrame, cfg: dict, scfg: dict) -> dict:
+    """The setup on the last bar of `bars` (pass completed candles only)."""
+    ind = compute_indicators(bars, cfg["indicators"])
+    ev = evaluate_direction(ind, "bear", cfg)
+    last = ind.iloc[-1]
+    confirmations = []
+    if last["close"] < last["open"]:
+        confirmations.append("red_candle")
+    if last["high"] > last["bb_upper"] and last["close"] < last["bb_upper"]:
+        confirmations.append("band_rejection")
+    wanted = set(scfg.get("confirm_any") or ["red_candle", "band_rejection"])
+    triggered = ev["met"] >= int(scfg.get("min_conditions", 3)) and bool(wanted & set(confirmations))
+    return {"triggered": triggered, "timeframe": SETUP_TF, "bar": ind.index[-1].isoformat(), "met": ev["met"],
+            "enabled": ev["enabled"], "conditions": ev["conditions"],
+            "confirmations": [c for c in confirmations if c in wanted],
+            "close": _num(last["close"]), "high": _num(last["high"]),
+            "indicators": {k: _num(last[k]) for k in ("rsi7", "rsi14", "stoch_k", "stoch_d", "bb_upper")
+                           if k in ind.columns}}
+
+
+def trade_plan(ticker: str, setup: dict, funds: list[dict], longs: list[dict], scfg: dict, risk: dict,
+               held: set[str] | None = None) -> dict:
+    """Entry / stop / target on the underlying, translated to each inverse fund,
+    plus which of the underlying's funds you already hold (dashboard positions)."""
+    entry = float(setup["close"])
+    stop_pct = float(scfg.get("stop_pct", 3.0)) / 100
+    target_pct = float(scfg.get("target_pct", 1.6)) / 100
+    risk_pct = float(risk.get("risk_per_trade_pct", 1.0)) / 100
+    cap = float(risk.get("max_position_pct", 25)) / 100
+    account = risk.get("account_value")
+    held = held or set()
+    legs = []
+    for f in sorted(funds, key=lambda e: -abs(e.get("leverage") or 1)):
+        lev = abs(f.get("leverage") or 1)
+        size = min(cap, risk_pct / (lev * stop_pct))
+        legs.append({"ticker": f["ticker"], "leverage": lev, "stop_loss_pct": lev * stop_pct,
+                     "target_gain_pct": lev * target_pct, "position_pct": size,
+                     "position_usd": round(size * float(account), 2) if account else None})
+    return {"underlying": ticker, "entry": round(entry, 2),
+            "stop": round(entry * (1 + stop_pct), 2), "target": round(entry * (1 - target_pct), 2),
+            "stop_pct": stop_pct, "target_pct": target_pct, "hold_days": scfg.get("hold_days", 2),
+            "legs": legs, "weak": ticker in set(scfg.get("weak_tickers") or []),
+            "holding_short": sorted(f["ticker"] for f in funds if f["ticker"] in held),
+            "holding_long": sorted([f["ticker"] for f in longs if f["ticker"] in held]
+                                   + ([ticker] if ticker in held else []))}
+
+
+def _pct(v: float, nd: int = 1) -> str:
+    return f"{v * 100:.{nd}f}%"
+
+
+def setup_message(item: dict, cfg: dict) -> str:
+    """Actionable Slack alert for the backtested bearish setup."""
+    st, plan = item["setup"], item["plan"]
+    rec = (setup_config(cfg) or {}).get("track_record") or {}
+    u = item["ticker"]
+    bar = dt.datetime.fromisoformat(st["bar"]).astimezone(ET)
+    end = "16:00" if bar.time() >= dt.time(13, 30) else "13:30"
+    i = st["indicators"]
+    met = ", ".join(_COND_TEXT[k] for k, v in st["conditions"].items() if v and k in _COND_TEXT)
+    lines = [f":chart_with_downwards_trend: **BEARISH 4h setup: {u}** ({item['name']}) · "
+             f"${plan['entry']:.2f} at the {bar:%a} {end} candle close"]
+    if plan["holding_long"]:
+        lines.append(f":warning: **You hold {', '.join(plan['holding_long'])}** (long {u}). "
+                     "This setup points the other way: consider tightening your stop or taking profit.")
+    if plan["holding_short"]:
+        lines.append(f"You already hold {', '.join(plan['holding_short'])}; adding more raises your risk on {u}.")
+    if not plan["legs"]:
+        lines.append("No inverse fund is mapped for this ETF; puts or a short would be the way to act on it.")
+    else:
+        lines.append("**Short via:** " + ", ".join(f"{leg['ticker']} ({leg['leverage']:g}x inverse)" for leg in plan["legs"]))
+        lead = plan["legs"][0]
+        size = f"{lead['ticker']} ≈ {_pct(lead['position_pct'], 0)} of the account"
+        if lead["position_usd"]:
+            size += f" (${lead['position_usd']:,.0f})"
+        lines += [
+            f"• **Entry:** at the next open, {u} near ${plan['entry']:.2f}. Skip it if {u} already opens below ${plan['target']:.2f}.",
+            f"• **Stop:** {u} trades above ${plan['stop']:.2f} (+{_pct(plan['stop_pct'])}), about -{_pct(lead['stop_loss_pct'])} on {lead['ticker']}.",
+            f"• **Target:** {u} ${plan['target']:.2f} (-{_pct(plan['target_pct'])}), about +{_pct(lead['target_gain_pct'])} on {lead['ticker']}. "
+            f"Otherwise exit after {plan['hold_days']} trading days.",
+            f"• **Size:** risking {(cfg.get('risk') or {}).get('risk_per_trade_pct', 1.0):g}% of the account, {size}.",
+        ]
+    if rec:
+        lines.append(f"• **Track record:** {_pct(rec['win_rate'], 0)} of these setups fell within {plan['hold_days']} days "
+                     f"(random: {_pct(rec['random_win_rate'], 0)}), average drop {_pct(rec['avg_move'], 2)} "
+                     f"(all ETFs, {rec.get('period', 'backtest')}).")
+    lines.append(f"• **Why:** {st['met']}/{st['enabled']} bearish conditions ({met}); the candle "
+                 + " and ".join(_CONFIRM_TEXT[c] for c in st["confirmations"])
+                 + f". RSI 7/14 {_fmt(i.get('rsi7'))}/{_fmt(i.get('rsi14'))}, StochRSI {_fmt(i.get('stoch_k'))}/{_fmt(i.get('stoch_d'))}, "
+                 f"upper band ${_fmt(i.get('bb_upper'), 2)}.")
+    if plan["weak"]:
+        lines.append(f":warning: **Weak ETF for this setup:** it lost money on {u} in the backtest. Consider passing or going smaller.")
+    lines += ["", "_Trade idea from the ETF scanner, not financial advice. You decide and place any trade._"]
+    return "\n".join(lines)
+
+
+def add_bear_setups(scan: dict, cfg: dict, now: dt.datetime, use_state: bool = True) -> None:
+    """Check each underlying's latest completed regular-hours 4h candle for the
+    setup (once per candle) and put triggered ones in scan["setups"]."""
+    scan["setups"] = []
+    scfg = setup_config(cfg)
+    if not scfg:
+        return
+    st = _read_json(SETUP_STATE_FILE) if use_state else {}
+    checked, posted = st.get("checked", {}), st.get("posted", {})
+    want = expected_setup_bar(now).isoformat()
+    need = min_bars_needed(cfg["indicators"])
+    held = {p["ticker"] for p in read_positions()} if use_state else set()
+    for res in scan.get("results", []):
+        t = res["ticker"]
+        if res.get("role") != "underlying" or checked.get(t) == want:
+            continue
+        try:
+            bars, _source, _note = _check_bars(cfg, t, now)
+            bars = drop_forming_bar(bars, SETUP_TF, now, SESSION_CLOSE)
+            if len(bars) < need:
+                raise RuntimeError(f"only {len(bars)} regular-hours 4h candles, need {need}")
+            setup = evaluate_setup(bars, cfg, scfg)
+        except Exception as exc:
+            scan.setdefault("errors", []).append({"ticker": t, "timeframe": "4h setup",
+                                                  "error": f"{type(exc).__name__}: {exc}"[:300]})
+            continue
+        if setup["bar"] == want:          # the data has the candle we expected: done until the next one
+            checked[t] = want
+        if not setup["triggered"]:
+            continue
+        new = posted.get(t) != setup["bar"]
+        posted[t] = setup["bar"]
+        scan["setups"].append({"ticker": t, "name": res.get("name", t), "new": new, "setup": setup,
+                               "plan": trade_plan(t, setup, res.get("trade_bear", []), res.get("trade_bull", []),
+                                                  scfg, cfg.get("risk") or {}, held)})
+    if use_state:
+        SETUP_STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        SETUP_STATE_FILE.write_text(json.dumps({"checked": checked, "posted": posted}, indent=2))
+
+
 def build_notification(scan: dict, cfg: dict) -> dict | None:
     """Slack messages (one per ticker) for alerts with a new trigger at slack.levels."""
     slack = cfg.get("slack") or {}
@@ -1411,17 +1581,20 @@ def build_notification(scan: dict, cfg: dict) -> dict | None:
     levels, tfs, dirs = _alert_filters(slack, scan.get("timeframes") or [])
     fresh = [a for a in scan.get("alerts", []) if _postable(a, slack, scan.get("timeframes"))]
     quick = [a for a in scan.get("mtf_alerts", []) if a["new"]]
+    setups = [x for x in scan.get("setups", []) if x["new"]]
     lost = [g for g in scan.get("lost", []) if g["direction"] in dirs and set(g["lost"]) & tfs] \
         if slack.get("lost_messages", True) else []
-    if not fresh and not quick and not lost:
+    if not fresh and not quick and not lost and not setups:
         return None
     now = dt.datetime.fromisoformat(scan["scanned_at"]) if scan.get("scanned_at") else dt.datetime.now(tz=ET)
     return {"channel_id": slack["channel_id"], "channel_name": slack.get("channel_name"),
-            "count": len(fresh) + len(quick) + len(lost), "lost_count": len(lost),
-            "messages": [alert_message(a, cfg, scan["timeframes"]) for a in fresh]
+            "count": len(setups) + len(fresh) + len(quick) + len(lost), "lost_count": len(lost),
+            "messages": [setup_message(x, cfg) for x in setups]
+                        + [alert_message(a, cfg, scan["timeframes"]) for a in fresh]
                         + [mtf_short_message(a, cfg) for a in quick]
                         + [lost_message(g, cfg, scan["timeframes"], now) for g in lost],
-            "charts": [chart_target(a, levels, [t for t in scan["timeframes"] if t in tfs]) for a in fresh]
+            "charts": [None] * len(setups)
+                      + [chart_target(a, levels, [t for t in scan["timeframes"] if t in tfs]) for a in fresh]
                       + [None] * (len(quick) + len(lost))}
 
 
@@ -1478,6 +1651,17 @@ def format_text(scan: dict, cfg: dict, show_all: bool) -> str:
         still = ", ".join(f"{lvl} on {tf}" for tf, lvl in g["still"].items()) or "nothing"
         lines.append(f"ENDED  {g['ticker']} {'bullish' if g['direction'] == 'bull' else 'bearish'} {g['level']} "
                      f"on {', '.join(g['lost'])}  (still: {still})")
+    if setup_config(cfg) and "setups" in scan:
+        lines.append("== 4h BEARISH SETUPS  (backtested; last completed regular-hours 4h candle)")
+        if not scan["setups"]:
+            lines.append("   (none)")
+        for item in scan["setups"]:
+            plan, st = item["plan"], item["setup"]
+            legs = ", ".join(f"{leg['ticker']} {leg['leverage']:g}x" for leg in plan["legs"]) or "(none mapped)"
+            lines.append(f" {'NEW' if item['new'] else '   '} {item['ticker']:<5} {st['met']}/{st['enabled']} "
+                         f"+{'/'.join(st['confirmations'])}  entry {plan['entry']:.2f}  stop {plan['stop']:.2f}  "
+                         f"target {plan['target']:.2f}  via {legs}{'  (weak ETF)' if plan['weak'] else ''}")
+        lines.append("")
     if scan.get("cleared"):
         lines.append("Cleared since last scan: " + ", ".join(scan["cleared"]))
     if scan["errors"]:
@@ -1770,6 +1954,7 @@ def scan_once(cfg: dict, args) -> dict:
         track_ma_moves(scan, cfg, frames, now)
     msgs = update_status(now, cfg, scan) if track else []
     add_4h_checks(scan, cfg)
+    add_bear_setups(scan, cfg, now, use_state=not args.no_state)
     signals = build_notification(scan, cfg)
     chart_frames = dict(frames)
     if not args.no_state:

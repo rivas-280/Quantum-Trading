@@ -204,6 +204,24 @@ alerts, because in testing the rule lost money in volatile markets. If VIX can't
 be fetched, quick shorts are skipped for that scan and the problem is listed in
 the scan's errors.
 
+### 4.3b 4h bearish setup with a trade plan (bearish → inverse fund)
+
+Checked once per completed **regular-hours 4h candle** of each underlying (so
+just after 13:30 and 16:00 ET): at least 3 of the 4 bearish conditions, and the
+candle **closed red** and/or **wicked above the upper band and closed back
+inside**. It's posted as a trade plan:
+
+- the inverse fund(s), with the entry (next open, skipped if the underlying
+  already opens past the target)
+- a stop at +3% on the underlying and a target at −1.6%, each translated to the
+  fund (about leverage × that), with a 2-trading-day time exit
+- a position size that loses 1% of the account at the stop (`risk:` in config)
+- the backtest's track record, and a warning on ETFs where it lost money
+- a warning if the dashboard's positions hold a **long** fund on that ETF (time
+  to tighten the stop) or already hold the inverse fund
+
+It comes from `backtest_down_moves.py` (section 12) and is set under `setups.bear_4h`.
+
 ### 4.4 The ⏳ "MACD hasn't turned yet" note
 
 Some alerts get an extra line saying MACD hasn't started turning yet, so the
@@ -551,6 +569,7 @@ The PC's back-tests are in the other `backtest_*.py` scripts:
 | `backtest_exits.py` | the daily method and its exits |
 | `backtest_outlook.py` | the morning outlook |
 | `backtest_filters.py`, `backtest_method.py` | filters, and your own MACD / Bollinger method |
+| `backtest_down_moves.py` | bearish filter variants on all 30 ETFs, in-sample vs out-of-sample (the 4h bearish setup) |
 
 They write `backtest_edges.json`, the table behind the EDGE / NO EDGE tags.
 `replay_check.py` confirms they have no look-ahead.
@@ -571,6 +590,14 @@ hours, trading the 3x funds, after costs):
 - Using the quick-short style rule for **longs** (SPXL, SOXL, TQQQ) was weaker than
   the existing long rules, so longs kept the original rules.
 - The **MACD-not-turning** split is in section 4.4.
+- **4h bearish setup** (`backtest_down_moves.py`, all 30 ETFs, daily 10 years and
+  hourly about 2 years, underlying prices, no costs): 3 of 4 bearish conditions on a
+  completed 4h candle that closed red or rejected the upper band fell within 2
+  days 61-63% of the time out of sample, vs 51% for random entries (about −0.8%
+  on the underlying on average). It worked on cyclicals and commodities (oil,
+  energy, banks, homebuilders, retail) and **lost on QQQ, SPY, IWM and tech/growth
+  ETFs**, which matches the finding above that shorting the index ETFs into
+  strength gets run over. Bearish setups on the daily chart showed no edge.
 
 Past results on three ETFs over about two years don't guarantee anything.
 Market regimes change.

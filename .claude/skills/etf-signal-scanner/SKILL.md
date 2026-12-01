@@ -104,7 +104,9 @@ thresholds, lengths, timeframes, the loop interval and the ticker universe
    `slack.alert_timeframes` / `alert_directions` limit which signal alerts are in
    `notify` (default all four timeframes, bullish only); longs also need the 4h chart
    to lean the same way (`slack.long_requires_4h_lean`, the alert shows the 4h line).
-   Shorts come from `mtf_alerts` (the quick-short alert, VIX <= 16) instead.
+   Shorts come from `mtf_alerts` (the quick-short alert, VIX <= 16) and from `setups`
+   (the backtested 4h bearish setup: a trade plan with entry, stop, target, size and
+   `plan.weak` / `plan.holding_long` warnings; list new ones first) instead.
    Dashboard settings in `state/settings.json` override config.yaml at every scan.
    `notify.charts` (and `notify.images` when the scanner posts directly with a bot
    token) describe the chart for each alert; via the connector, post the text messages only.
