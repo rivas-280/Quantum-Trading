@@ -11,4 +11,5 @@ __pycache__/
 .claude/skills/etf-signal-scanner/.venv/
 .claude/skills/etf-signal-scanner/logs/
 .claude/skills/etf-signal-scanner/webull_credentials.yaml
+.claude/skills/etf-signal-scanner/alpaca_credentials.yaml
 webull_data_sdk.log*

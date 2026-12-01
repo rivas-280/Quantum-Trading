@@ -46,7 +46,7 @@ CONFIG_FILE = SKILL_DIR / "config.yaml"
 POSITIONS_FILE = SKILL_DIR / "state" / "positions.json"     # the "My positions" list (read by the scanner)
 WEBULL_LOGIN_FILE = SKILL_DIR / "state" / "webull_login.json"
 WEBULL_TOKEN_FILE = SKILL_DIR / "state" / "webull_token" / "token.txt"
-SOURCE_NAMES = {"webull": "Webull", "yfinance": "Yahoo Finance", "yahoo": "Yahoo Finance", "csv": "CSV files"}
+SOURCE_NAMES = {"webull": "Webull", "alpaca": "Alpaca", "yfinance": "Yahoo Finance", "yahoo": "Yahoo Finance", "csv": "CSV files"}
 ICON_FILE = REPO_DIR / "windows" / "etf-scanner.ico"
 TASK_NAME = "ETF Signal Scanner"
 ET = ZoneInfo("America/New_York")
@@ -690,7 +690,7 @@ EDGES_FILE = SKILL_DIR / "backtest_edges.json"
 PATTERN_STATE_FILE = SKILL_DIR / "state" / "pattern_alerts.json"
 GUIDE_FILE = SKILL_DIR / "docs" / "guide.html"
 SCANNER_MODULES = ("scan", "pattern_alerts", "edges", "daily_method", "market_outlook", "ma_moves", "snapshot",
-                   "patterns", "setups", "gaps", "trendlines", "webull_source")
+                   "patterns", "setups", "gaps", "trendlines", "webull_source", "alpaca_source")
 
 EMOJI = {":white_check_mark:": "✔", ":large_yellow_circle:": "◐", ":white_circle:": "○", ":arrow_up_small:": "▲",
          ":arrow_down_small:": "▼", ":calendar:": "▦", ":warning:": "⚠", ":chart_with_upwards_trend:": "▲",
@@ -1526,8 +1526,8 @@ class Dashboard(tk.Tk):
                 return "Yahoo Finance (last scan was made before the Webull switch; restart the scanner to use Webull)", ""
             return "no scan yet", ""
         text = SOURCE_NAMES.get(src, src)
-        if wanted == "webull" and err:
-            return f"{text} (Webull unavailable: {err[:160]})", RED
+        if wanted in ("webull", "alpaca") and err:
+            return f"{text} ({SOURCE_NAMES[wanted]} unavailable: {err[:160]})", RED
         if src == "webull":
             exp = self._webull_expiry()
             if exp:
@@ -1768,8 +1768,11 @@ class Dashboard(tk.Tk):
         if d.get("heartbeat_error"):
             out.append((f"The heartbeat post to {d.get('heartbeat_channel') or '#heartbeat'} is failing: "
                         f"{d['heartbeat_error'][:120]}", False))
-        if s.get("requested_source") == "webull" and s.get("source_error"):
-            out.append((f"Webull data is unavailable, so the last scan used Yahoo Finance: {s['source_error'][:140]}", False))
+        wanted = s.get("requested_source")
+        if wanted in ("webull", "alpaca") and s.get("source_error"):
+            fix = "" if wanted == "webull" else " Run scan.py --alpaca-check to test the saved keys."
+            out.append((f"{SOURCE_NAMES[wanted]} data is unavailable, so the last scan used "
+                        f"{SOURCE_NAMES.get(s.get('source'), 'the backup source')}: {s['source_error'][:140]}.{fix}", False))
         exp = self._webull_expiry()
         if s.get("source") == "webull" and exp and (exp - now_et()).total_seconds() < 2 * 86400:
             out.append((f"The Webull login runs out {when(exp)}. Press Connect Webull to renew it.", False))
@@ -1897,8 +1900,9 @@ class Dashboard(tk.Tk):
         else:
             self.tiles["next"].set("—", "paused" if alive else "scanner not running", WARN if alive else CRIT)
         src = s.get("source")
-        if s.get("requested_source") == "webull" and s.get("source_error"):
-            self.tiles["data"].set(SOURCE_NAMES.get(src, src or "—"), "Webull unavailable, using the backup", CRIT)
+        if s.get("requested_source") in ("webull", "alpaca") and s.get("source_error"):
+            self.tiles["data"].set(SOURCE_NAMES.get(src, src or "—"),
+                                   f"{SOURCE_NAMES[s['requested_source']]} unavailable, using the backup", CRIT)
         elif src:
             exp = self._webull_expiry() if src == "webull" else None
             soon = bool(exp and (exp - now_et()).total_seconds() < 2 * 86400)

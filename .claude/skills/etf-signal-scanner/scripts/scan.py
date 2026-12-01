@@ -583,6 +583,21 @@ def load_bars(ticker: str, timeframes: list[str], data_cfg: dict, session,
             bars = clean_bars(bars)
             out[tf] = bars if src == tf else resample_session(bars, TIMEFRAMES[tf][1], session_hours(data_cfg)[0])
         return out
+    if source == "alpaca":
+        import alpaca_source as al
+        anchor, out = session_hours(data_cfg)[0], {}
+        for tf in timeframes:
+            interval, derived = al.plan(TIMEFRAMES[tf][1], TIMEFRAMES[tf][0])
+            got = (prefetched or {}).get(interval)
+            if got is None:
+                got = al.fetch_bars([ticker], interval, al.history_days(interval, data_cfg), prepost,
+                                    data_cfg.get("alpaca_feed", "iex"))
+            bars = got.get(ticker.upper())
+            if bars is None or bars.empty:
+                raise RuntimeError(f"Alpaca returned no {interval} candles")
+            bars = clean_bars(bars)
+            out[tf] = resample_session(bars, TIMEFRAMES[tf][1], anchor) if derived else bars
+        return out
     ranges = data_cfg.get("history_range", "auto")
     anchor = session_hours(data_cfg)[0]
     if source == "csv":
@@ -628,6 +643,30 @@ def prefetch_webull(tickers: list[str], timeframes: list[str], data_cfg: dict) -
     except Exception as exc:                      # unexpected response layout etc.
         wb.reset_client()
         return None, f"{type(exc).__name__}: {exc}"
+
+
+def prefetch_alpaca(tickers: list[str], timeframes: list[str], data_cfg: dict) -> tuple[dict | None, str | None]:
+    """Every ticker's candles from Alpaca, one paged request per interval.
+    Returns ({interval: {TICKER: bars}}, None), or (None, why it failed)."""
+    try:
+        import alpaca_source as al
+    except ImportError as exc:
+        return None, f"{type(exc).__name__}: {exc}"
+    try:
+        prepost = bool(data_cfg.get("include_prepost", False))
+        wanted = list(dict.fromkeys(al.plan(TIMEFRAMES[tf][1], TIMEFRAMES[tf][0])[0] for tf in timeframes))
+        return {iv: al.fetch_bars(tickers, iv, al.history_days(iv, data_cfg), prepost,
+                                  data_cfg.get("alpaca_feed", "iex")) for iv in wanted}, None
+    except al.AlpacaError as exc:
+        return None, str(exc)
+    except Exception as exc:
+        al.reset_client()
+        return None, f"{type(exc).__name__}: {exc}"
+
+
+PRIMARY_SOURCES = {"webull": ("Webull", prefetch_webull), "alpaca": ("Alpaca", prefetch_alpaca)}
+SOURCE_LABELS = {"webull": "Webull", "alpaca": "Alpaca", "yfinance": "Yahoo Finance", "yahoo": "Yahoo Finance",
+                 "csv": "CSV files"}
 
 
 # ---------------------------------------------------------------- multi-timeframe quick-short alert
@@ -736,13 +775,14 @@ def run_scan(cfg: dict, only: set[str] | None, now: dt.datetime) -> dict:
     load_tfs = list(dict.fromkeys(timeframes + (mtf["timeframes"] if mtf["enabled"] else [])))
     requested = data_cfg.get("source", "yfinance")
     prefetched, source_error = None, None
-    if requested == "webull":
-        prefetched, source_error = prefetch_webull([t["ticker"] for t in targets], load_tfs, data_cfg)
+    if requested in PRIMARY_SOURCES:
+        label, prefetch = PRIMARY_SOURCES[requested]
+        prefetched, source_error = prefetch([t["ticker"] for t in targets], load_tfs, data_cfg)
         if source_error:
             fallback = data_cfg.get("fallback_source")
             if not fallback:
-                raise RuntimeError(f"Webull data unavailable: {source_error}")
-            print(f"{now.astimezone(ET):%Y-%m-%d %H:%M} Webull data unavailable ({source_error}); "
+                raise RuntimeError(f"{label} data unavailable: {source_error}")
+            print(f"{now.astimezone(ET):%Y-%m-%d %H:%M} {label} data unavailable ({source_error}); "
                   f"using {fallback} for this scan.", file=sys.stderr, flush=True)
             data_cfg = {**data_cfg, "source": fallback}
     session = None
@@ -1497,17 +1537,20 @@ def update_status(now: dt.datetime, cfg: dict, scan: dict | None) -> list[str]:
             msgs.append(f":white_check_mark: **ETF scanner market data is back** · {now_et:%H:%M} ET, "
                         f"{scan['tickers_scanned']} of {total} ETFs scanned.")
             st["outage"] = False
-        if scan.get("requested_source") == "webull":
+        wanted = scan.get("requested_source")
+        if wanted in PRIMARY_SOURCES:
+            label, flag = PRIMARY_SOURCES[wanted][0], f"{wanted}_down"
             err = scan.get("source_error")
-            if err and not st.get("webull_down"):
+            backup = SOURCE_LABELS.get(scan.get("source"), scan.get("source") or "the backup source")
+            if err and not st.get(flag):
                 msgs.append(
-                    f":warning: **Webull data unavailable** · {now_et:%H:%M} ET: {err[:300]}. "
-                    f"Scanning with {scan.get('source', 'the backup source')} data until it's fixed; "
-                    "this posts again when Webull data is back.")
-                st["webull_down"] = True
-            elif not err and st.get("webull_down"):
-                msgs.append(f":white_check_mark: **Webull data is back** · {now_et:%H:%M} ET; scanning with Webull again.")
-                st["webull_down"] = False
+                    f":warning: **{label} data unavailable** · {now_et:%H:%M} ET: {err[:300]}. "
+                    f"Scanning with {backup} data until it's fixed; "
+                    f"this posts again when {label} data is back.")
+                st[flag] = True
+            elif not err and st.get(flag):
+                msgs.append(f":white_check_mark: **{label} data is back** · {now_et:%H:%M} ET; scanning with {label} again.")
+                st[flag] = False
         st.update(running=True, last_scan=scan["scanned_at"])
     STATUS_FILE.parent.mkdir(parents=True, exist_ok=True)
     STATUS_FILE.write_text(json.dumps(st, indent=2))
@@ -1678,7 +1721,7 @@ def attach_charts(scan: dict, cfg: dict, frames: dict) -> None:
         return
     import snapshot
     bars = int((cfg.get("slack") or {}).get("chart_bars", 90))
-    source = {"webull": "Webull", "yfinance": "Yahoo Finance"}.get(scan.get("source"), scan.get("source") or "")
+    source = SOURCE_LABELS.get(scan.get("source"), scan.get("source") or "")
     images = []
     for target in note["charts"]:
         # pattern alerts bring their own regular-hours frame, cut at the alert candle, and lines to draw
@@ -1815,7 +1858,7 @@ def heartbeat_message(status: dict, now: dt.datetime) -> str:
     if result == "market_closed":
         parts.append(f"outside scan hours ({status.get('hours', '')})")
     if s.get("scanned_at"):
-        src = {"webull": "Webull", "yfinance": "Yahoo"}.get(s.get("source"), s.get("source") or "")
+        src = {**SOURCE_LABELS, "yfinance": "Yahoo"}.get(s.get("source"), s.get("source") or "")
         parts.append(f"last scan {_hhmm(s['scanned_at'])}: {s.get('tickers_scanned', 0)} ETFs, "
                      f"{s.get('signal_count', 0)} signal(s), {s.get('error_count', 0)} error(s)"
                      + (f", {src} data" if src else ""))
@@ -2028,7 +2071,7 @@ def _check_bars(cfg: dict, underlying: str) -> tuple[pd.DataFrame, str, str | No
         return load_bars(underlying, [CHECK_TF], data_cfg, session)[CHECK_TF], data_cfg.get("source", "yfinance"), None
     except Exception as exc:
         fallback = data_cfg.get("fallback_source")
-        if data_cfg.get("source") != "webull" or not fallback:
+        if data_cfg.get("source") not in PRIMARY_SOURCES or not fallback:
             raise
         data_cfg["source"] = fallback
         bars = load_bars(underlying, [CHECK_TF], data_cfg, None)[CHECK_TF]
@@ -2152,6 +2195,9 @@ def latest_price(cfg: dict, ticker: str) -> tuple[float, str, str]:
         if source == "webull":
             import webull_source as wb
             bars = wb.fetch_bars([ticker], "15m", 40, True).get(ticker.upper())
+        elif source == "alpaca":
+            import alpaca_source as al
+            bars = al.fetch_bars([ticker], "15m", 5, True, data_cfg.get("alpaca_feed", "iex")).get(ticker.upper())
         elif source in ("yfinance", "yahoo"):
             bars = fetch_yfinance(ticker, "15m", "5d", True)
         else:
@@ -2164,7 +2210,7 @@ def latest_price(cfg: dict, ticker: str) -> tuple[float, str, str]:
         return from_source(data_cfg.get("source", "yfinance"))
     except Exception:
         fallback = data_cfg.get("fallback_source")
-        if data_cfg.get("source") != "webull" or not fallback:
+        if data_cfg.get("source") not in PRIMARY_SOURCES or not fallback:
             raise
         return from_source(fallback)
 
@@ -2702,7 +2748,7 @@ def main(argv=None) -> int:
     p.add_argument("--tickers", help="comma-separated subset / ad-hoc tickers")
     p.add_argument("--timeframes", "--timeframe", dest="timeframes",
                    help="override data.timeframes, comma-separated (e.g. 1h,4h,1d)")
-    p.add_argument("--source", help="override data.source (yfinance | yahoo | csv)")
+    p.add_argument("--source", help="override data.source (webull | alpaca | yfinance | yahoo | csv)")
     p.add_argument("--loop", action="store_true", help="keep scanning every interval")
     p.add_argument("--interval", type=int, help="override interval_minutes for --loop")
     p.add_argument("--no-state", action="store_true", help="don't read/write new-vs-ongoing state")
@@ -2716,6 +2762,10 @@ def main(argv=None) -> int:
                    help="print the monthly + weekly market outlook (with --post-slack: also post it) and exit")
     p.add_argument("--test-chart", metavar="TICKER[:TF]",
                    help="draw one chart (e.g. SPY:4h) and post it via the Slack bot token, then exit")
+    p.add_argument("--alpaca-keys", action="store_true",
+                   help="type your Alpaca API key ID and secret (hidden), test them and save them "
+                        "in alpaca_credentials.yaml (git-ignored)")
+    p.add_argument("--alpaca-check", action="store_true", help="test the saved Alpaca keys with one small request")
     p.add_argument("--webull-login", action="store_true",
                    help="log in to the Webull OpenAPI (approve the request in the Webull app), check data access, and exit")
     p.add_argument("--check", metavar="TICKER[,TICKER]",
@@ -2793,6 +2843,32 @@ def main(argv=None) -> int:
             print(f"Chart upload failed: {exc}", file=sys.stderr)
             return 1
         print(f"Chart posted to {cfg['slack'].get('channel_name', 'the alert channel')} ({path}).")
+        return 0
+
+    if args.alpaca_keys or args.alpaca_check:
+        import alpaca_source as al
+        if args.alpaca_keys:
+            import getpass
+            key = input("Alpaca API key ID: ").strip()
+            secret = getpass.getpass("Alpaca API secret key (hidden): ").strip()
+            if not key or not secret:
+                print("Nothing saved: both are needed.", file=sys.stderr)
+                return 1
+            old = al.CREDENTIALS_FILE.read_text() if al.CREDENTIALS_FILE.exists() else None
+            al.save_credentials(key, secret)
+        try:
+            print(al.check())
+        except al.AlpacaError as exc:
+            print(f"Alpaca check failed: {exc}", file=sys.stderr)
+            if args.alpaca_keys:                  # don't keep keys that don't work
+                if old is None:
+                    al.CREDENTIALS_FILE.unlink(missing_ok=True)
+                else:
+                    al.CREDENTIALS_FILE.write_text(old)
+                print("The keys were not saved.", file=sys.stderr)
+            return 1
+        if args.alpaca_keys:
+            print(f"Saved in {al.CREDENTIALS_FILE}. Set data.source: alpaca in config.yaml to use it.")
         return 0
 
     if args.webull_login:

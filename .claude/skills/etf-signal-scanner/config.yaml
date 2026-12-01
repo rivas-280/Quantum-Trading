@@ -19,12 +19,19 @@ post_close_delay_seconds: 20
 data:
   # webull = Webull OpenAPI (needs webull_credentials.yaml, an approved login and an
   #          OpenAPI market-data subscription; uses Webull's own 1h/2h/4h/D candles)
+  # alpaca = Alpaca market data (needs an Alpaca API key: run scan.py --alpaca-keys;
+  #          1h/2h/3h/4h are built from its 30-minute bars, anchored like the others)
   # yfinance | yahoo (direct HTTP, often rate-limited) | csv
   source: webull
   # If Webull data fails (login needs approval, not subscribed, outage), scan with this
   # instead and post a one-time Slack notice. Remove the line to skip the scan instead.
   fallback_source: yfinance
   webull_bars: 600       # candles requested per timeframe from Webull (max 1200)
+  # Alpaca feed: iex = free, real time, IEX exchange only (prices track the market,
+  # volume is a small share); delayed_sip = free, all exchanges, 15 min late;
+  # sip = all exchanges in real time (Alpaca's paid data plan).
+  alpaca_feed: iex
+  alpaca_history_days: {intraday: 120, daily: 730}   # calendar days downloaded per scan
   # Chart timeframes every ticker is evaluated on. When any of them triggers,
   # the alert shows all of them. 2h / 3h / 4h are built from 1h bars anchored
   # to the 09:30 ET open. Also supported: 1m 2m 5m 15m 30m 1h 1d.

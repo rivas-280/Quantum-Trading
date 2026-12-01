@@ -41,6 +41,7 @@ def _private_move_log(tmp_path, monkeypatch):
     monkeypatch.setattr(snapshot, "CHART_DIR", tmp_path / "charts")
     monkeypatch.setattr(scan.daily_method, "STORE_FILE", tmp_path / "daily_method.json")
     monkeypatch.setattr(scan, "SETTINGS_FILE", tmp_path / "settings.json")
+    monkeypatch.setattr(scan, "OUTLOOK_FILE", tmp_path / "outlook.json")     # not the real state file
 
 
 # ---------------------------------------------------------------- indicators
@@ -671,8 +672,11 @@ def test_pause_resume_messages(cfg):
 
 
 def loop_harness(cfg, tmp_path, monkeypatch, steps, paused_at_start=False, seen_tickers=None, start_control=None,
-                 post_fails=False, hb_url=None, urls=None):
-    """Run run_loop with fake scans; each time.sleep runs the next step, then Ctrl-C."""
+                 post_fails=False, hb_url=None, urls=None, outlook=False):
+    """Run run_loop with fake scans; each time.sleep runs the next step, then Ctrl-C.
+    The morning outlook only runs when `outlook` (not whenever the real clock says it's due)."""
+    if not outlook:
+        monkeypatch.setattr(scan.market_outlook, "due", lambda *a, **k: False)
     monkeypatch.setattr(scan, "heartbeat_target", lambda c: ("webhook", hb_url) if hb_url else None)
     monkeypatch.setattr(scan, "bot_token", lambda: None)
     urls = [] if urls is None else urls
@@ -1078,7 +1082,7 @@ def test_webull_outage_and_recovery_posted_once(cfg, tmp_path, monkeypatch):
     down = {**fake_scan(30, 0), "requested_source": "webull", "source": "yfinance", "source_error": "NOT_SUBSCRIBED"}
     up = {**fake_scan(30, 0), "requested_source": "webull", "source": "webull", "source_error": None}
     first = scan.update_status(t, cfg, down)
-    assert len(first) == 1 and "Webull data unavailable" in first[0] and "yfinance" in first[0]
+    assert len(first) == 1 and "Webull data unavailable" in first[0] and "Yahoo Finance" in first[0]
     assert scan.update_status(t, cfg, down) == []                     # only once
     back = scan.update_status(t, cfg, up)
     assert len(back) == 1 and "Webull data is back" in back[0]
@@ -2158,7 +2162,7 @@ def test_loop_posts_outlook_once(cfg, tmp_path, monkeypatch):
     runs = []
     monkeypatch.setattr(scan, "run_outlook", lambda c, post, now=None: runs.append(post) or
                         {"posted": True, "text": "**Morning outlook**", "verdict": {"risk": "ELEVATED", "bottom": None}})
-    _, _, d = loop_harness(cfg, tmp_path, monkeypatch, [lambda: None, lambda: None])
+    _, _, d = loop_harness(cfg, tmp_path, monkeypatch, [lambda: None, lambda: None], outlook=True)
     assert runs == [True] and d["outlook"]["risk"] == "ELEVATED"
     assert json.loads((tmp_path / "outlook.json").read_text())["last_posted"]
 
@@ -2293,3 +2297,141 @@ def test_scan_posts_method_notes(cfg, monkeypatch):
                                 "name": "S&P 500", "funds": "SPXL (3x)"}
     sig = {"channel_id": "C", "messages": ["alert"], "charts": [None]}
     assert scan.merge_method_notes(sig, [note], cfg, {})["messages"] == ["alert", "setup!"]
+
+
+
+# ---------------------------------------------------------------- Alpaca market data
+
+def alpaca_rows(day="2026-11-05", start="04:00", end="20:00", minutes=30, base=100.0):
+    """Raw Alpaca bars (as alpaca-py returns them with raw_data=True), UTC timestamps."""
+    idx = pd.date_range(f"{day} {start}", f"{day} {end}", freq=f"{minutes}min", tz=ET, inclusive="left")
+    return [{"t": t.tz_convert("UTC").strftime("%Y-%m-%dT%H:%M:%SZ"), "o": base + i, "h": base + i + 1,
+             "l": base + i - 1, "c": base + i + 0.5, "v": 1000 + i, "n": 5, "vw": base + i} for i, t in enumerate(idx)]
+
+
+class FakeAlpaca:
+    def __init__(self, rows_by_symbol=None, error=None):
+        self.rows, self.error, self.requests = rows_by_symbol or {}, error, []
+
+    def get_stock_bars(self, req):
+        self.requests.append(req)
+        if self.error:
+            raise self.error
+        syms = req.symbol_or_symbols if isinstance(req.symbol_or_symbols, list) else [req.symbol_or_symbols]
+        return {s: self.rows.get(s, []) for s in syms if self.rows.get(s)}
+
+
+def test_alpaca_frames_sessions_and_request(monkeypatch):
+    pytest.importorskip("alpaca")
+    import alpaca_source as al
+    fake = FakeAlpaca({"SPY": alpaca_rows(), "QQQ": alpaca_rows(base=500)})
+    monkeypatch.setattr(al, "client", lambda: fake)
+    now = dt.datetime(2026, 11, 6, 12, tzinfo=dt.timezone.utc)
+    reg = al.fetch_bars(["spy", "QQQ", "SPY"], "30m", 120, False, "delayed_sip", now=now)
+    (req,) = fake.requests
+    assert sorted(req.symbol_or_symbols) == ["QQQ", "SPY"]                       # one batched request
+    assert str(req.feed.value) == "delayed_sip" and str(req.adjustment.value) == "split"
+    assert req.start.replace(tzinfo=None) == (now - dt.timedelta(days=120)).replace(tzinfo=None)
+    spy = reg["SPY"]
+    assert spy.index[0] == pd.Timestamp("2026-11-05 09:30", tz=ET) and spy.index[-1] == pd.Timestamp("2026-11-05 15:30", tz=ET)
+    assert list(spy.columns) == ["open", "high", "low", "close", "volume"] and spy.index.tz is not None
+    ext = al.fetch_bars(["SPY"], "30m", 120, True, now=now)["SPY"]
+    assert ext.index[0].strftime("%H:%M") == "04:00" and ext.index[-1].strftime("%H:%M") == "19:30"
+    daily = al._frame([{"t": "2026-11-05T05:00:00Z", "o": 1, "h": 2, "l": 0.5, "c": 1.5, "v": 9}], "1d", False)
+    assert daily.index[0] == pd.Timestamp("2026-11-05", tz=ET)                    # midnight ET, like Yahoo's
+    with pytest.raises(al.AlpacaError, match="unknown data.alpaca_feed"):
+        al.fetch_bars(["SPY"], "30m", 10, False, "nasdaq")
+    assert al.fetch_bars([], "30m", 10, False) == {}
+
+
+def test_alpaca_plan_builds_anchored_candles(cfg):
+    import alpaca_source as al
+    assert al.plan(60, "60m") == ("30m", True) and al.plan(240, "60m") == ("30m", True)
+    assert al.plan(1440, "1d") == ("1d", False) and al.plan(15, "15m") == ("15m", False)
+    rows = []
+    for day in ("2026-11-04", "2026-11-05"):
+        rows += alpaca_rows(day, "09:30", "16:00")
+    bars = scan.clean_bars(__import__("alpaca_source")._frame(rows, "30m", False))
+    data_cfg = {"source": "alpaca", "include_prepost": False}
+    got = scan.load_bars("SPY", ["1h", "4h"], data_cfg, None, {"30m": {"SPY": bars}})
+    assert [t.strftime("%H:%M") for t in got["1h"].index[:3]] == ["09:30", "10:30", "11:30"]   # 09:30 open, not 10:00
+    assert [t.strftime("%H:%M") for t in got["4h"].index[:2]] == ["09:30", "13:30"]
+    first = got["1h"].iloc[0]
+    assert first.open == 100 and first.close == 101.5 and first.high == 102 and first.volume == 1000 + 1001
+
+
+def test_alpaca_credentials(tmp_path, monkeypatch):
+    import alpaca_source as al
+    for v in ("ALPACA_API_KEY_ID", "ALPACA_API_SECRET_KEY", "APCA_API_KEY_ID", "APCA_API_SECRET_KEY"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setattr(al, "CREDENTIALS_FILE", tmp_path / "alpaca_credentials.yaml")
+    with pytest.raises(al.AlpacaError, match="--alpaca-keys"):
+        al.credentials()
+    al.save_credentials(" PKTEST ", " s3cret\n")
+    assert al.credentials() == ("PKTEST", "s3cret")
+    (tmp_path / "alpaca_credentials.yaml").write_text("key_id: PK\n")
+    with pytest.raises(al.AlpacaError, match="missing"):
+        al.credentials()
+    monkeypatch.setenv("APCA_API_KEY_ID", "ENVKEY")
+    monkeypatch.setenv("APCA_API_SECRET_KEY", "ENVSECRET")
+    assert al.credentials() == ("ENVKEY", "ENVSECRET")
+
+
+def test_alpaca_errors_are_explained(monkeypatch):
+    pytest.importorskip("alpaca")
+    import alpaca_source as al
+    class Refused(Exception):
+        def __init__(self, code):
+            super().__init__('{"message":"forbidden"}')
+            self.status_code = code
+    monkeypatch.setattr(al, "client", lambda: FakeAlpaca(error=Refused(403)))
+    with pytest.raises(al.AlpacaError, match="without a paid data plan"):
+        al.fetch_bars(["SPY"], "30m", 10, False, "sip")
+    monkeypatch.setattr(al, "client", lambda: FakeAlpaca(error=Refused(401)))
+    with pytest.raises(al.AlpacaError, match="--alpaca-keys"):
+        al.fetch_bars(["SPY"], "30m", 10, False)
+    monkeypatch.setattr(al, "client", lambda: FakeAlpaca(error=ConnectionError("timed out")))
+    with pytest.raises(al.AlpacaError, match="ConnectionError"):
+        al.fetch_bars(["SPY"], "30m", 10, False)
+
+
+def test_scan_uses_alpaca_and_falls_back(cfg, monkeypatch, capsys):
+    pytest.importorskip("alpaca")
+    import alpaca_source as al
+    cfg["multi_timeframe_short"]["enabled"] = False
+    cfg["data"].update(source="alpaca", fallback_source="yfinance", include_prepost=False)
+    rows = []
+    for d in pd.bdate_range("2026-08-03", "2026-11-05"):
+        rows += alpaca_rows(str(d.date()), "09:30", "16:00", base=100 + d.day_of_year % 7)
+    daily = [{"t": f"{d.date()}T05:00:00Z", "o": 100, "h": 101 + i % 3, "l": 99, "c": 100 + (i % 5) / 2, "v": 1e6}
+             for i, d in enumerate(pd.bdate_range("2025-11-03", "2026-11-05"))]
+    calls = []
+    def fake_fetch(tickers, interval, days, prepost, feed="iex", now=None):
+        calls.append((tuple(sorted(tickers)), interval, days, prepost, feed))
+        src = daily if interval == "1d" else rows
+        return {t.upper(): al._frame(src, interval, prepost) for t in tickers}
+    monkeypatch.setattr(al, "fetch_bars", fake_fetch)
+    out = scan.run_scan(cfg, {"SPY", "QQQ"}, dt.datetime(2026, 11, 5, 16, 5, tzinfo=ET))
+    assert out["source"] == "alpaca" and out["source_error"] is None and out["tickers_scanned"] == 2, out["errors"]
+    assert sorted(c[1] for c in calls) == ["1d", "30m"] and all(len(c[0]) == 2 for c in calls)   # one batch each
+    assert {c[2] for c in calls} == {120, 730} and all(c[4] == "iex" for c in calls)
+    def boom(*a, **k):
+        raise al.AlpacaError("Alpaca didn't accept the API key (401)")
+    monkeypatch.setattr(al, "fetch_bars", boom)
+    seen = []
+    monkeypatch.setattr(scan, "load_bars", lambda t, tfs, dc, s, pre=None: seen.append(dc["source"]) or (_ for _ in ()).throw(RuntimeError("offline")))
+    out = scan.run_scan(cfg, {"SPY"}, dt.datetime(2026, 11, 5, 12, tzinfo=ET))
+    assert out["source"] == "yfinance" and out["requested_source"] == "alpaca" and "401" in out["source_error"]
+    assert seen == ["yfinance"] and "Alpaca data unavailable" in capsys.readouterr().err
+
+
+def test_alpaca_outage_and_recovery_posted_once(cfg, tmp_path, monkeypatch):
+    monkeypatch.setattr(scan, "STATUS_FILE", tmp_path / "status.json")
+    t = dt.datetime(2026, 11, 6, 10, 0, tzinfo=ET)
+    down = {**fake_scan(30, 0), "requested_source": "alpaca", "source": "yfinance", "source_error": "401"}
+    up = {**fake_scan(30, 0), "requested_source": "alpaca", "source": "alpaca", "source_error": None}
+    first = scan.update_status(t, cfg, down)
+    assert len(first) == 1 and "Alpaca data unavailable" in first[0] and "Yahoo Finance" in first[0]
+    assert scan.update_status(t, cfg, down) == []
+    back = scan.update_status(t, cfg, up)
+    assert len(back) == 1 and "Alpaca data is back" in back[0]

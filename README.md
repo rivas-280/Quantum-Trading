@@ -345,7 +345,8 @@ It's a filter to avoid fighting the 4h chart, not a buy signal.
 | Source | Used for | Notes |
 |---|---|---|
 | **Webull OpenAPI** (`data.source: webull`) | candles, by default | Needs an App Key/Secret (`webull_credentials.yaml`, git-ignored), a login approved in the Webull app (lasts about 2 weeks), and an OpenAPI market-data subscription. The 1h, 2h, 4h and daily candles match the Webull app; 3h is built from 1h. |
-| **Yahoo via yfinance** | fallback (`fallback_source`), VIX, backtests | No key. If Webull fails, the scan uses Yahoo and Slack gets a one-time notice. |
+| **Alpaca** (`data.source: alpaca`) | candles, optional | Needs an Alpaca API key (paper-account keys work), saved with `scan.py --alpaca-keys`. Feed `data.alpaca_feed`: `iex` (free, real time, IEX exchange only), `delayed_sip` (free, all exchanges, 15 min late) or `sip` (paid). 1h/2h/3h/4h are built from 30-minute bars, anchored at 09:30 (04:00 with extended hours). |
+| **Yahoo via yfinance** | fallback (`fallback_source`), VIX, backtests | No key. If Webull or Alpaca fails, the scan uses Yahoo and Slack gets a one-time notice. |
 | Yahoo direct HTTP / CSV | optional | `source: yahoo` (often rate-limited) or `source: csv` (files in `data/`) |
 
 Session handling:
@@ -417,6 +418,8 @@ python scripts/scan.py --positions
 python scripts/scan.py --test-slack             # post one test message
 python scripts/scan.py --webull-login           # renew the Webull login
 python scripts/scan.py --outlook                # print the morning outlook now
+python scripts/scan.py --alpaca-keys           # save and test an Alpaca API key (typed, hidden)
+python scripts/scan.py --alpaca-check          # test the saved Alpaca key
 python scripts/scan.py --ma-moves               # how often signals reached the 20 MA
 python scripts/scan.py --test-heartbeat         # post one heartbeat
 python scripts/scan.py --test-chart SOXX:4h     # draw (and with a bot token, post) one chart
@@ -481,6 +484,7 @@ scheduled task. The main settings:
 | `interval_minutes` | 15 | minutes between scans |
 | `market_hours_only` | true | skip scans outside 04:00-20:00 ET (09:30-16:00 without extended hours) |
 | `data.source` / `fallback_source` | webull / yfinance | where candles come from |
+| `data.alpaca_feed` / `alpaca_history_days` | iex / 120 and 730 days | Alpaca feed and how much history each scan downloads |
 | `data.timeframes` | `[1h, 2h, 4h, 1d]` | charts for the long rules |
 | `data.include_prepost` | true | include pre-market and after-hours candles |
 | `data.closed_bars_only` | false | false = judge the still-forming candle too |
@@ -576,6 +580,7 @@ Market regimes change.
   scripts/
     scan.py             the scanner: data, indicators, rules, state, Slack, positions, --loop
     webull_source.py    Webull OpenAPI candles (login, batching, UTC times)
+    alpaca_source.py    Alpaca candles (30-minute bars built into 1h-4h, feeds, keys)
     dashboard.py        Tk dashboard;  chart.py: candle chart window;  snapshot.py: Slack chart images
     pattern_alerts.py   pattern / setup / gap alerts  (patterns.py, setups.py, gaps.py, trendlines.py)
     edges.py            reads backtest_edges.json: EDGE / WEAK EDGE / NO EDGE
@@ -603,6 +608,7 @@ All of these live under `.claude/skills/etf-signal-scanner/`:
 | `state/positions.json` / `position_alerts.json` | your positions, and which loss levels were already posted |
 | `slack_webhook_url.txt` | the webhook URL (secret) |
 | `webull_credentials.yaml` | Webull App Key and Secret (secret) |
+| `alpaca_credentials.yaml` | Alpaca API key ID and secret (secret) |
 | `state/settings.json` | choices made in the dashboard's Settings (override config.yaml) |
 | `state/alert_feed.jsonl` | every Slack post, for the Alert feed tab |
 | `state/pattern_alerts.json`, `daily_method.json`, `outlook.json`, `ma_moves.json` | what each alert type already posted or is following |

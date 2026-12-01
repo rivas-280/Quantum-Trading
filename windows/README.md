@@ -61,6 +61,30 @@ that approval lasts about two weeks. When it runs out, Slack gets a
 "Webull data unavailable" notice: open the dashboard, press **Connect Webull**,
 and approve the request in the Webull app.
 
+## 1c. Alpaca market data (optional)
+
+Alpaca is another candle source. Its API is simple and doesn't need a login
+approved every two weeks. You need an Alpaca account; free paper-trading API
+keys work for market data:
+
+1. Log in at <https://app.alpaca.markets>, switch to **Paper Trading**, and under
+   **API Keys** click **Generate New Keys**. Keep the window open.
+2. In PowerShell, in the Quantum-Trading folder, run
+   ```powershell
+   .claude\skills\etf-signal-scanner\.venv\Scripts\python.exe -m pip install alpaca-py
+   .claude\skills\etf-signal-scanner\.venv\Scripts\python.exe .claude\skills\etf-signal-scanner\scripts\scan.py --alpaca-keys
+   ```
+   Paste the **Key ID**, then the **Secret Key** (it isn't shown as you paste). It
+   tests them and saves them in `alpaca_credentials.yaml` (git-ignored) only if they work.
+3. In `.claude\skills\etf-signal-scanner\config.yaml` set `source: alpaca` under
+   `data:`, then press **Restart** in the dashboard.
+
+The free plan offers two feeds (`data.alpaca_feed`): `iex` (the default) is real time
+but only counts trades on the IEX exchange, so prices track the market closely while
+volume is a small share; `delayed_sip` covers every exchange but is 15 minutes late.
+`sip` (every exchange, real time) needs Alpaca's paid data plan. If Alpaca fails, the
+scanner falls back to Yahoo Finance and says so in Slack, as with Webull.
+
 ## 2. Get the code onto the PC
 
 Either:
