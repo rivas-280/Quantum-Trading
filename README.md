@@ -539,9 +539,18 @@ not reachable from other machines, that reads the same `state/` files.
 - **Right side:** your positions with P&L and whether the 4h chart is with or
   against you, then the Alert feed (click an item for the full message).
 
-**Pause / Resume** and **Scan now** work like the desktop window's buttons. The
-page refreshes every 5 seconds. Settings, the ETF picker, the back-test
-scorecard and Health stay in the desktop window. Another port: `--port 8766`.
+Above the cards, **Start**, **Pause / Resume**, **↻ Restart** and **Scan now** work
+like the desktop window's buttons, and a yellow bar says when the scanner is
+running older code than what's on disk. **ETFs to scan ▾** and **⚙ Settings**
+are the same choices as the desktop window (same files, so either window can
+change them). The right side also has a form to add positions by hand (× removes
+them; Webull ones can only be closed in Webull) and **Check before buying**.
+Signals that ended today are listed under the setups.
+
+The other tabs: **Back-test scorecard** (every rule, EDGE / WEAK EDGE / NO EDGE),
+**20 MA moves** (how far price came back to the 20 MA after each SIGNAL) and
+**Health** (process, Windows task, data source, Slack, Webull sync, last scan
+errors, and the end of the log). The page refreshes every 5 seconds. Another port: `--port 8766`.
 
 ## 11. Configuration
 
@@ -663,6 +672,7 @@ Market regimes change.
     alpaca_source.py    Alpaca candles (30-minute bars built into 1h-4h, feeds, keys)
     dashboard.py        Tk dashboard;  chart.py: candle chart window;  snapshot.py: Slack chart images
     web_dashboard.py    browser dashboard (web/index.html), served on 127.0.0.1 only
+    dashboard_core.py   what both dashboards share: Settings, scorecard, check, positions, task
     pattern_alerts.py   pattern / setup / gap alerts  (patterns.py, setups.py, gaps.py, trendlines.py)
     edges.py            reads backtest_edges.json: EDGE / WEAK EDGE / NO EDGE
     daily_method.py     daily long method;  market_outlook.py: morning outlook;  ma_moves.py: 20 MA moves

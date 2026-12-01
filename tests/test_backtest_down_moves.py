@@ -72,7 +72,7 @@ def test_end_to_end_report(cfg, tmp_path, monkeypatch):
         seed = sum(map(ord, ticker))
         hourly = random_bars(3500, seed, freq="1h", start="2025-01-02 09:30")
         t = hourly.index.time
-        hourly = hourly[(hourly.index.dayofweek < 5) & (t >= dt.time(9, 30)) & (t < dt.time(16, 0))]
+        hourly = hourly[(hourly.index.day_of_week < 5) & (t >= dt.time(9, 30)) & (t < dt.time(16, 0))]
         return {"60m": hourly, "1d": random_bars(2500, seed + 1)}
     monkeypatch.setattr(backtest, "load_history", fake_history)
     assert backtest.main(["--tickers", "SPY,QQQ", "--out", str(tmp_path)]) == 0

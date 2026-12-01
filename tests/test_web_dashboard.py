@@ -23,8 +23,11 @@ NOW = dt.datetime(2026, 12, 1, 11, 0, tzinfo=ET)
 def state(tmp_path, monkeypatch):
     for name, f in [("DASHBOARD_FILE", "dashboard.json"), ("CONTROL_FILE", "control.json"),
                     ("POSITIONS_FILE", "positions.json"), ("ACCOUNT_FILE", "account.json"),
-                    ("FEED_FILE", "alert_feed.jsonl")]:
+                    ("FEED_FILE", "alert_feed.jsonl"), ("SETTINGS_FILE", "settings.json")]:
         monkeypatch.setattr(web, name, tmp_path / f)
+    monkeypatch.setattr(web, "_universe", [{"ticker": "SPY", "name": "S&P 500"}, {"ticker": "XLE", "name": "Energy"},
+                                           {"ticker": "QQQ", "name": "Nasdaq"}])
+    monkeypatch.setattr(web.core, "task_state", lambda: None)
     return tmp_path
 
 
@@ -66,6 +69,7 @@ def test_position_rows_and_kpis():
 def test_apply_action():
     assert web.apply_action("pause", {"tickers": ["SPY"]}, NOW) == {"tickers": ["SPY"], "paused": True}
     assert web.apply_action("resume", {"paused": True}, NOW) == {"paused": False}
+    assert web.apply_action("restart", {}, NOW) == {"restart": NOW.isoformat(timespec="seconds")}
     got = web.apply_action("scan_now", {"paused": True}, NOW)
     assert got["paused"] is False and got["scan_now"] == NOW.isoformat(timespec="seconds")
     with pytest.raises(ValueError):
@@ -144,3 +148,90 @@ def test_scan_summary_carries_sparks_and_setups():
     assert out["rows"][0]["spark"] == {"tf": "1h", "t": [1, 2], "c": [1.0, 2.0]}
     assert out["setups"] == [{"ticker": "XLE", "name": "Energy", "new": True, "bar": "b", "met": 3,
                               "confirmations": ["red_candle"], "plan": {"entry": 90.0}}]
+
+
+def _post(server, path, body):
+    return _req(server + path, json.dumps(body).encode(), {"X-ETF-Scanner": "1"})
+
+
+def test_tickers_choice(server, state):
+    code, body = _post(server, "/api/control", {"action": "tickers", "tickers": ["xle", "spy", "NOPE"]})
+    assert code == 200
+    assert json.loads((state / "control.json").read_text())["tickers"] == ["XLE", "SPY"]
+    got = web.build_state(NOW)
+    assert got["selection"] == ["SPY", "XLE"] and len(got["universe"]) == 3       # config order
+    assert _post(server, "/api/control", {"action": "tickers", "tickers": ["NOPE"]})[0] == 400
+    assert _post(server, "/api/control", {"action": "tickers", "tickers": None})[0] == 200
+    assert json.loads((state / "control.json").read_text())["tickers"] is None
+    assert web.build_state(NOW)["selection"] is None
+
+
+def test_start_and_restart_when_stopped_runs_the_task(server, state, monkeypatch):
+    runs = []
+    monkeypatch.setattr(web.core, "run_task", lambda: runs.append(1) or (True, "SUCCESS"))
+    code, body = _post(server, "/api/control", {"action": "start"})
+    assert code == 200 and "Starting" in json.loads(body)["message"] and runs == [1]
+    code, body = _post(server, "/api/control", {"action": "restart"})            # not running: same as Start
+    assert code == 200 and runs == [1, 1]
+    assert json.loads((state / "control.json").read_text())["paused"] is False
+
+
+def test_restart_when_running_asks_the_scanner(server, state, monkeypatch):
+    write(state / "dashboard.json", {"heartbeat": web.core.now_et().isoformat(), "state": "idle"})
+    monkeypatch.setattr(web, "restart_later", lambda asked: None)
+    assert _post(server, "/api/control", {"action": "restart"})[0] == 200
+    assert json.loads((state / "control.json").read_text())["restart"]
+
+
+def test_settings_save_clean_and_reset(server, state):
+    code, body = _post(server, "/api/settings", {"values": {"pattern_alerts.no_edge": True, "slack.alert_timeframes": ["4h", "9m"],
+                                                           "rules.rsi.require": "bogus", "slack.webhook": "x"}})
+    assert code == 200
+    saved = json.loads((state / "settings.json").read_text())
+    assert saved["pattern_alerts.no_edge"] is True and saved["slack.alert_timeframes"] == ["4h"]
+    assert "slack.webhook" not in saved and "rules.rsi.require" not in saved
+    assert web.build_state(NOW)["settings"]["pattern_alerts.no_edge"] is True
+    assert _post(server, "/api/settings", {"reset": True})[0] == 200
+    assert not (state / "settings.json").exists()
+
+
+def test_positions_add_and_remove(server, state):
+    write(state / "positions.json", {"positions": [{"id": "webull-SOXL", "ticker": "SOXL", "entry": 30, "source": "webull"}]})
+    assert _post(server, "/api/positions", {"add": {"ticker": "tqqq", "price": "$71.50", "shares": "10"}})[0] == 200
+    code, body = _post(server, "/api/positions", {"add": {"ticker": "tqqq", "price": "abc"}})
+    assert code == 400 and "price" in json.loads(body)["error"]
+    saved = json.loads((state / "positions.json").read_text())["positions"]
+    added = saved[-1]
+    assert (added["ticker"], added["entry"], added["shares"]) == ("TQQQ", 71.5, 10)
+    assert _post(server, "/api/positions", {"remove": "webull-SOXL"})[0] == 400       # comes from Webull
+    assert _post(server, "/api/positions", {"remove": added["id"]})[0] == 200
+    assert [p["ticker"] for p in json.loads((state / "positions.json").read_text())["positions"]] == ["SOXL"]
+
+
+def test_check_before_buying(server, monkeypatch):
+    monkeypatch.setattr(web.core, "run_check", lambda t, cfg=None: ({"verdict": "with"}, [f"{t} leans up"]))
+    code, body = _post(server, "/api/check", {"ticker": "soxl"})
+    assert code == 200 and json.loads(body) == {"ticker": "SOXL", "verdict": "with", "lines": ["SOXL leans up"]}
+    assert _post(server, "/api/check", {"ticker": "<script>"})[0] == 400
+
+
+def test_scorecard_moves_and_log(server, monkeypatch, tmp_path):
+    import ma_moves
+    monkeypatch.setattr(ma_moves, "STORE_FILE", tmp_path / "ma_moves.json")
+    code, body = _req(server + "/api/scorecard")
+    assert code == 200 and "rows" in json.loads(body)
+    code, body = _req(server + "/api/moves")
+    assert code == 200 and json.loads(body)["rows"] == []
+    log = tmp_path / "scanner.log"
+    log.write_text("one\ntwo\n")
+    monkeypatch.setattr(web.core, "LOG_FILE", log)
+    assert web.core.log_tail(1, log) == ["two"]
+    assert _req(server + "/api/log")[0] == 200
+
+
+def test_health_never_has_secrets(state):
+    write(state / "dashboard.json", {"heartbeat": NOW.isoformat(), "slack_webhook": True, "heartbeat_channel": "#hb",
+                                     "last_scan": {"source_error": "Webull 429", "errors": [{"ticker": "SPY", "error": "x"}]}})
+    h = web.build_state(NOW)["health"]
+    assert h["slack_webhook"] is True and h["source_error"] == "Webull 429" and h["errors"][0]["ticker"] == "SPY"
+    assert all(not isinstance(v, str) or "hooks.slack.com" not in v for v in h.values())

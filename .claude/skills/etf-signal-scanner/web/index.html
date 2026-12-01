@@ -104,6 +104,40 @@
   .empty { color: var(--faint); font-size: 13px; padding: 10px 0; }
   .note { color: var(--muted); font-size: 12.5px; margin-top: 8px; }
   .err { color: #ff8d90; }
+  nav.tabs { display: flex; gap: 4px; margin: -4px 0 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  nav.tabs button { background: none; border: 0; border-bottom: 2px solid transparent; border-radius: 0; padding: 10px 14px; color: var(--muted); }
+  nav.tabs button.on { color: var(--text); border-bottom-color: var(--accent); }
+  nav.tabs .spacer { flex: 1; }
+  nav.tabs .tool { border: 1px solid var(--line); border-radius: 10px; padding: 6px 12px; margin: 4px 0 6px 6px; color: var(--text); }
+  .tab { display: none; } .tab.on { display: block; }
+  .banner { display: none; align-items: center; gap: 12px; padding: 10px 14px; margin-bottom: 14px; border-radius: 12px;
+            background: rgba(227,179,65,.12); border: 1px solid rgba(227,179,65,.4); color: #f1d27a; }
+  .banner.show { display: flex; } .banner.bad { background: rgba(242,85,90,.12); border-color: rgba(242,85,90,.4); color: #ff9a9d; }
+  .msg { color: var(--muted); font-size: 12.5px; min-height: 18px; margin-top: 6px; } .msg.ok { color: var(--good); } .msg.bad { color: var(--bad); }
+  input[type=text] { font: inherit; color: var(--text); background: var(--panel2); border: 1px solid var(--line); border-radius: 9px; padding: 7px 10px; min-width: 0; }
+  input[type=text]:focus { outline: none; border-color: rgba(255,138,61,.6); }
+  .form { display: grid; grid-template-columns: 1fr 1fr 1fr auto; gap: 6px; margin-top: 12px; }
+  .x { background: none; border: 0; color: var(--faint); padding: 2px 6px; font-size: 15px; } .x:hover { color: var(--bad); }
+  .checkout pre { white-space: pre-wrap; font: 12.5px/1.5 inherit; margin: 8px 0 0; color: var(--text); }
+  .verdict-with { color: var(--good); } .verdict-against { color: var(--bad); } .verdict-neutral { color: var(--warn); }
+  table.t { width: 100%; border-collapse: collapse; font-size: 13px; }
+  table.t th { text-align: left; color: var(--muted); font-weight: 500; padding: 8px 10px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: var(--panel); }
+  table.t td { padding: 8px 10px; border-bottom: 1px solid var(--grid); vertical-align: top; }
+  table.t tr:hover td { background: rgba(255,255,255,.02); }
+  .v-edge { color: var(--good); } .v-weak { color: #9fd8b5; } .v-worse { color: var(--bad); } .v-none, .v-few { color: var(--faint); }
+  .kv { display: grid; grid-template-columns: 200px 1fr; gap: 8px 16px; font-size: 13.5px; }
+  .kv div:nth-child(odd) { color: var(--muted); }
+  .log { background: #0e0c14; border: 1px solid var(--line); border-radius: 12px; padding: 12px; font: 12px/1.5 ui-monospace, Consolas, monospace;
+         max-height: 420px; overflow: auto; white-space: pre-wrap; color: #cfcbe0; }
+  dialog { background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 18px; padding: 22px 24px; max-width: 640px; width: 92vw; }
+  dialog::backdrop { background: rgba(5,4,10,.6); }
+  dialog h3 { margin: 0 0 4px; font-size: 16px; } dialog h4 { margin: 16px 0 4px; font-size: 13.5px; }
+  dialog label { display: flex; gap: 8px; align-items: flex-start; padding: 3px 0; font-size: 13.5px; cursor: pointer; }
+  dialog .row { display: flex; gap: 14px; flex-wrap: wrap; }
+  dialog .foot { display: flex; gap: 8px; margin-top: 18px; align-items: center; }
+  .picks { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px 12px; max-height: 50vh; overflow: auto; margin-top: 10px; }
+  input[type=checkbox], input[type=radio] { accent-color: var(--accent); margin-top: 3px; }
+  .ended { opacity: .75; }
   @media (max-width: 1150px) { .layout { grid-template-columns: 1fr; } .kpis { grid-template-columns: repeat(2, 1fr); } }
 </style>
 </head>
@@ -114,10 +148,25 @@
     <span class="pill" id="status"><span class="dot"></span><b id="statusText">Connecting…</b><span id="statusSub"></span></span>
     <span class="spacer"></span>
     <span class="muted small" id="updated"></span>
-    <button id="btnPause">Pause</button>
-    <button id="btnScan" class="primary">Scan now</button>
+    <button id="btnStart" title="Start the scanner (or resume it after a pause)">Start</button>
+    <button id="btnPause" title="Stop scanning until you press Start (or Resume)">Pause</button>
+    <button id="btnRestart" title="Stop the scanner and start it again, so it loads the latest code and settings">↻ Restart</button>
+    <button id="btnScan" class="primary" title="Scan right away, even outside market hours">Scan now</button>
   </header>
+  <div class="banner" id="banner"><span id="bannerText"></span><span class="spacer"></span><button id="bannerBtn">Restart now</button></div>
+  <div class="msg" id="topMsg" style="margin:-6px 0 8px"></div>
 
+  <nav class="tabs" id="tabs">
+    <button data-tab="overview" class="on">Overview</button>
+    <button data-tab="scorecard">Back-test scorecard</button>
+    <button data-tab="moves">20 MA moves</button>
+    <button data-tab="health">Health</button>
+    <span class="spacer"></span>
+    <button class="tool" id="btnPick">ETFs to scan ▾</button>
+    <button class="tool" id="btnSettings">⚙ Settings</button>
+  </nav>
+
+  <div class="tab on" id="tab-overview">
   <section class="kpis" id="kpis"></section>
 
   <div class="layout">
@@ -138,6 +187,11 @@
       <div class="section-title"><h2>Bearish 4h setups</h2><span class="muted small">backtested: about 62% of these fell over 2 days vs 51% at random</span></div>
       <div class="grid" id="setups"></div>
 
+      <div id="endedWrap" style="display:none">
+        <div class="section-title"><h2>Signals that ended today</h2><span class="muted small">no longer met on the timeframes shown</span></div>
+        <div class="card"><table class="t" id="ended"></table></div>
+      </div>
+
       <div class="section-title"><h2>Watchlist</h2><span class="muted small" id="watchNote"></span></div>
       <div class="grid" id="watch"></div>
     </main>
@@ -147,6 +201,21 @@
         <div class="head"><h2>My positions</h2><span class="spacer"></span><span class="muted small" id="posNote"></span></div>
         <div class="acct" id="acct"></div>
         <div id="positions"></div>
+        <form class="form" id="posForm" autocomplete="off">
+          <input type="text" name="ticker" placeholder="Fund, e.g. SOXL" maxlength="10">
+          <input type="text" name="price" placeholder="Price paid">
+          <input type="text" name="shares" placeholder="Shares (optional)">
+          <button type="submit">Add</button>
+        </form>
+        <div class="msg" id="posMsg">Positions you add here get the same −10% loss alerts as Webull ones.</div>
+      </div>
+      <div class="card checkout">
+        <div class="head"><h2>Check before buying</h2><span class="spacer"></span><span class="muted small">which way the 4h chart leans</span></div>
+        <form class="form" id="checkForm" style="grid-template-columns: 1fr auto; margin-top: 0" autocomplete="off">
+          <input type="text" name="ticker" placeholder="Ticker, e.g. SOXL or SOXX" maxlength="10">
+          <button type="submit">Check</button>
+        </form>
+        <div id="checkOut" class="msg"></div>
       </div>
       <div class="card">
         <div class="head"><h2>Alert feed</h2><span class="spacer"></span><span class="muted small">what went to Slack</span></div>
@@ -154,7 +223,65 @@
       </div>
     </aside>
   </div>
+  </div>
+
+  <div class="tab" id="tab-scorecard">
+    <div class="card">
+      <div class="head"><h2>Back-test scorecard</h2><span class="muted small" id="scoreNote"></span></div>
+      <div class="muted small" style="margin-bottom:10px">Every alert rule, graded by the back-tests: EDGE = clearly better than a random candle, WEAK EDGE = better but not by much.</div>
+      <div style="max-height:70vh;overflow:auto"><table class="t" id="score"></table></div>
+    </div>
+  </div>
+
+  <div class="tab" id="tab-moves">
+    <div class="card">
+      <div class="head"><h2>20 MA moves</h2><span class="muted small" id="movesNote"></span></div>
+      <div class="muted small" style="margin-bottom:10px">After each SIGNAL, how far price came back toward its 20-candle moving average.</div>
+      <div style="max-height:70vh;overflow:auto"><table class="t" id="moves"></table></div>
+    </div>
+  </div>
+
+  <div class="tab" id="tab-health">
+    <div class="layout" style="grid-template-columns: minmax(0,1fr) minmax(0,1fr)">
+      <div class="card"><div class="head"><h2>Scanner</h2></div><div class="kv" id="healthKv"></div></div>
+      <div class="card"><div class="head"><h2>Errors in the last scan</h2></div><div id="healthErr"></div></div>
+    </div>
+    <div class="card" style="margin-top:16px"><div class="head"><h2>Log</h2><span class="spacer"></span><span class="muted small">logs/scanner.log, newest at the bottom</span></div><div class="log" id="log"></div></div>
+  </div>
 </div>
+
+<dialog id="dlgSettings">
+  <h3>Settings</h3>
+  <div class="muted small">What the scanner posts to Slack. Used from the next scan, no restart needed.</div>
+  <h4>Signal alerts posted to Slack</h4>
+  <div class="muted small">Long alerts post only when the 4h chart leans the same way. Bearish setups come from the 4h setup and quick-short alerts, so Bearish here is normally off.</div>
+  <div class="row" id="setTfs"></div>
+  <div class="row" id="setDirs"></div>
+  <label><input type="checkbox" data-s="slack.lost_messages"> "Signal ended" messages</label>
+  <label><input type="checkbox" data-s="slack.charts"> Chart images with alerts (needs the Slack bot token)</label>
+  <h4>Daily long method</h4>
+  <label><input type="checkbox" data-s="daily_method.enabled"> Post daily long setups, confirmed entries and exits</label>
+  <label><input type="checkbox" data-s="daily_method.take_profit_note"> Also post "consider taking profit" when the daily turns down from overbought</label>
+  <h4>Chart patterns</h4>
+  <label><input type="checkbox" data-s="pattern_alerts.enabled"> Post pattern, setup and gap alerts (EDGE and WEAK EDGE ones with a chart)</label>
+  <label><input type="checkbox" data-s="pattern_alerts.no_edge"> Also list the ones without an edge (grouped in one message)</label>
+  <label><input type="checkbox" data-s="pattern_alerts.no_edge_1h_at_close"> Hold the 1h no-edge list for one message after the close</label>
+  <h4>RSI rule for oversold / overbought</h4>
+  <label><input type="radio" name="rsi" value="lead"> RSI 7 leads: RSI 7 past 30/70 with RSI 14 past 40/60</label>
+  <label><input type="radio" name="rsi" value="all"> Both: RSI 7 and RSI 14 past 30/70</label>
+  <label><input type="radio" name="rsi" value="any"> Either: RSI 7 or RSI 14 past 30/70</label>
+  <h4>Other messages</h4>
+  <label><input type="checkbox" data-s="outlook.enabled"> Morning market outlook (weekdays 08:00 ET)</label>
+  <label><input type="checkbox" data-s="heartbeat.enabled"> Heartbeat every 30 minutes</label>
+  <div class="foot"><button class="primary" id="setSave">Save</button><button id="setReset">Reset to config.yaml</button><button id="setClose">Close</button><span class="msg" id="setMsg"></span></div>
+</dialog>
+
+<dialog id="dlgPick">
+  <h3>ETFs to scan</h3>
+  <div class="muted small">Only the ticked ETFs are scanned and alerted on. The choice is remembered.</div>
+  <div class="picks" id="picks"></div>
+  <div class="foot"><button class="primary" id="pickApply">Apply</button><button id="pickAll">All</button><button id="pickNone">None</button><button id="pickClose">Close</button><span class="msg" id="pickMsg"></span></div>
+</dialog>
 
 <script>
 "use strict";
@@ -367,7 +494,7 @@ function renderPositions() {
     return `<div class="pos"><span class="avatar">${esc(p.ticker.slice(0, 4))}</span>
       <div><b>${esc(p.ticker)}</b> <span class="muted small">${p.shares ? esc(p.shares) + " sh @ " : "@ "}$${Number(p.entry).toFixed(2)}${p.source === "webull" ? " · Webull" : ""}</span>
         <div class="small ${p.lean === "against" ? "down" : "muted"}">${esc(lean)}${p.alerted ? " · alerted at −" + esc(p.alerted) + "%" : ""}${p.error ? '<span class="err">price unavailable</span>' : ""}</div></div>
-      <div class="r"><b>${money(p.price)}</b><span class="small ${cls(p.change_pct)}">${pct(p.change_pct)}${p.pnl != null ? " · " + signed(p.pnl) : ""}</span></div></div>`;
+      <div class="r"><b>${p.price == null && !p.error ? '<span class="muted small">next scan…</span>' : money(p.price)}${p.source === "webull" ? "" : ` <button class="x" data-rm="${esc(p.id)}" title="Remove from the list">×</button>`}</b><span class="small ${cls(p.change_pct)}">${p.price == null ? "" : pct(p.change_pct)}${p.pnl != null ? " · " + signed(p.pnl) : ""}</span></div></div>`;
   }).join("");
 }
 
@@ -390,6 +517,17 @@ function renderStatus() {
   $("statusSub").textContent = sub;
   $("btnPause").textContent = s.state === "paused" ? "Resume" : "Pause";
   $("btnPause").disabled = $("btnScan").disabled = !s.alive;
+  $("btnStart").style.display = s.alive ? "none" : "";
+  $("btnPause").style.display = s.alive ? "" : "none";
+  const h = S.health || {}, b = $("banner");
+  let text = "", bad = false, btn = false;
+  if (h.stale_code) { text = "The scanner is running older code or settings than what's on disk. Restart it to load them."; btn = true; }
+  else if (h.source_error) { text = "Market data problem: " + h.source_error; bad = true; }
+  else if (!s.alive && s.heartbeat) { text = "The scanner isn't running, so nothing is scanned or posted. Press Start."; bad = true; }
+  b.className = "banner" + (text ? " show" : "") + (bad ? " bad" : "");
+  $("bannerText").textContent = text; $("bannerBtn").style.display = btn ? "" : "none";
+  const n = (S.selection || []).length, total = (S.universe || []).length;
+  $("btnPick").textContent = "ETFs to scan: " + (n ? n + " of " + total : "all" + (total ? " " + total : "")) + " ▾";
   const sc = S.scan;
   $("updated").textContent = sc.scanned_at ? `Last scan ${when(sc.scanned_at)}${sc.source ? " · " + sc.source : ""}${sc.error_count ? " · " + sc.error_count + " errors" : ""}` : "No scan yet";
 }
@@ -402,7 +540,86 @@ function render() {
   const rows = interesting();
   $("watch").innerHTML = rows.length ? rows.map(watchCard).join("") : `<div class="card empty">No scan results yet.</div>`;
   $("watchNote").textContent = rows.length ? "most active first · ▲▼ = which way each timeframe leans" : "";
-  renderPositions(); renderFeed();
+  renderPositions(); renderFeed(); renderEnded();
+  if (tab === "health") renderHealth();
+}
+
+function renderEnded() {
+  const g = S.lost || [];
+  $("endedWrap").style.display = g.length ? "" : "none";
+  $("ended").innerHTML = "<tr><th>ETF</th><th>Setup</th><th>Level</th><th>Ended</th><th>What changed</th><th>Funds</th></tr>" + g.map(x => {
+    const still = Object.entries(x.still || {}).map(([tf, l]) => l + " on " + tf).join(", ");
+    return `<tr class="ended"><td><b>${esc(x.ticker)}</b></td><td>${x.direction === "bull" ? "Bullish ▲" : "Bearish ▼"}</td><td>${esc(x.level)}</td>
+      <td>${esc(when(x.ended_at))}</td><td>gone on ${esc((x.lost || []).join(", "))}${still ? "; still " + esc(still) : ""}</td><td>${esc((x.funds || []).join(", ") || "none mapped")}</td></tr>`;
+  }).join("");
+}
+
+// ---------------------------------------------------------------- tabs
+let tab = "overview";
+const VERDICT = {edge: "✔ EDGE", weak: "◐ WEAK EDGE", worse: "▼ Worse than average", none: "○ No edge", few: "… Too few to tell"};
+async function getJSON(url) { const r = await fetch(url, {cache: "no-store"}); return r.json(); }
+async function showTab(name) {
+  tab = name;
+  document.querySelectorAll("#tabs [data-tab]").forEach(b => b.classList.toggle("on", b.dataset.tab === name));
+  document.querySelectorAll(".tab").forEach(t => t.classList.toggle("on", t.id === "tab-" + name));
+  if (name === "overview" && S) renderChart();
+  if (name === "scorecard") {
+    const d = await getJSON("/api/scorecard");
+    $("scoreNote").textContent = d.built ? "built " + d.built + " ET" : "no back-test table yet";
+    $("score").innerHTML = "<tr><th>Verdict</th><th>Area</th><th>Rule</th><th>TF</th><th>Cases</th><th>Result</th><th>Versus</th><th>z</th></tr>" +
+      d.rows.map(r => `<tr><td class="v-${esc(r.verdict)}">${esc(VERDICT[r.verdict] || r.verdict)}</td><td>${esc(r.area)}</td><td>${esc(r.rule)}</td><td>${esc(r.tf)}</td><td>${esc(r.n)}</td><td>${esc(r.result)}</td><td class="muted">${esc(r.versus)}</td><td class="muted">${esc(r.z)}</td></tr>`).join("");
+  }
+  if (name === "moves") {
+    const d = await getJSON("/api/moves"), a = d.summary || {};
+    $("movesNote").textContent = (a.signals ? `${a.hits} of ${a.signals} signals reached the 20 MA (${Math.round(a.hit_rate)}%) · average best ${Math.round(a.avg_best_pct)}% of the way` : "no finished moves yet") + (d.open ? ` · ${d.open} being followed now` : "");
+    const res = {hit: "reached MA", missed: "missed", open: "following"};
+    $("moves").innerHTML = "<tr><th>ETF</th><th>Setup</th><th>TF</th><th>Signal</th><th>Entry</th><th>20 MA then</th><th>Away</th><th>Result</th><th>Best % of way</th><th>Candles</th><th>Went against</th></tr>" +
+      d.rows.map(m => `<tr><td><b>${esc(m.ticker)}</b></td><td>${m.direction === "bull" ? "Bullish ▲" : "Bearish ▼"}</td><td>${esc(m.timeframe)}</td><td>${esc(when(m.alerted_at || m.signal_bar, true))}</td>
+        <td>${money(m.entry)}</td><td>${money(m.ma_at_signal)}</td><td>${(m.distance_pct || 0).toFixed(2)}%</td><td class="${m.result === "hit" ? "up" : m.result === "missed" ? "down" : ""}">${esc(res[m.result] || m.result)}</td>
+        <td>${Math.round(m.best_pct || 0)}%</td><td>${esc(m.result === "hit" ? m.bars_to_hit : m.bars_watched || 0)}</td><td>${Math.round(m.against_pct || 0)}%</td></tr>`).join("");
+  }
+  if (name === "health") {
+    renderHealth();
+    const d = await getJSON("/api/log");
+    const box = $("log"); box.textContent = d.lines.length ? d.lines.join("\n") : "No log yet."; box.scrollTop = box.scrollHeight;
+  }
+}
+
+function renderHealth() {
+  const h = S.health || {}, s = S.status, yes = (v, t, f) => v ? t : `<span class="err">${f}</span>`;
+  const hb = h.heartbeat_every ? (h.heartbeat_webhook ? (h.heartbeat_error ? `<span class="err">to ${esc(h.heartbeat_channel)} failed: ${esc(h.heartbeat_error)}</span>` : `to ${esc(h.heartbeat_channel)} every ${esc(h.heartbeat_every)} min${h.heartbeat_posted ? ", last " + esc(when(h.heartbeat_posted)) : ""}`) : `no webhook for ${esc(h.heartbeat_channel)}`) : "off";
+  const kv = [
+    ["Scanner", `${esc($("statusText").textContent)}${h.pid ? " · process " + esc(h.pid) : ""}${h.host ? " on " + esc(h.host) : ""}`],
+    ["Started", esc(when(h.started_at, true))],
+    ["Windows task", esc(h.task || "not installed or not Windows")],
+    ["Code on disk", h.code_changed_at ? esc(when(h.code_changed_at, true)) + (h.stale_code ? ' · <span class="err">newer than the running scanner: Restart</span>' : " · loaded") : "—"],
+    ["Scan hours / every", `${esc(s.hours || "—")} · ${esc(s.interval_minutes || "—")} min`],
+    ["Last check", `${esc(when(s.last_check, true))}${s.message ? " · " + esc(s.message) : ""}`],
+    ["Market data", h.source ? esc(h.source) + (h.requested_source && h.requested_source !== h.source ? ` (asked for ${esc(h.requested_source)})` : "") : "—"],
+    ["Data problem", h.source_error ? `<span class="err">${esc(h.source_error)}</span>` : "none"],
+    ["Slack alerts", yes(h.slack_webhook, "webhook saved", "no webhook saved: nothing is posted")],
+    ["Chart images", h.charts ? yes(h.slack_bot, "on (bot token saved)", "no bot token saved") : "off"],
+    ["Heartbeat", hb],
+    ["Webull account sync", S.account.synced_at ? (S.account.error ? `<span class="err">${esc(S.account.error)}</span>` : "synced " + esc(ago(S.account.synced_at))) : "off"],
+    ["Back-test table", esc(h.edges_built ? when(h.edges_built, true) : "none")],
+  ];
+  $("healthKv").innerHTML = kv.map(([k, v]) => `<div>${k}</div><div>${v}</div>`).join("");
+  const e = h.errors || [];
+  $("healthErr").innerHTML = e.length ? `<table class="t"><tr><th>ETF</th><th>TF</th><th>Error</th></tr>` + e.map(x => `<tr><td>${esc(x.ticker)}</td><td>${esc(x.timeframe || "")}</td><td class="muted">${esc(x.error)}</td></tr>`).join("") + "</table>" : `<div class="empty">None.</div>`;
+}
+
+// ---------------------------------------------------------------- actions
+async function post(url, body) {
+  const r = await fetch(url, {method: "POST", headers: {"Content-Type": "application/json", "X-ETF-Scanner": "1"}, body: JSON.stringify(body)});
+  let d = {}; try { d = await r.json(); } catch (e) {}
+  if (!r.ok || d.ok === false) throw new Error(d.error || d.message || "HTTP " + r.status);
+  return d;
+}
+function say(id, text, kind) { const m = $(id); m.textContent = text || ""; m.className = "msg" + (kind ? " " + kind : ""); }
+async function control(action, extra) {
+  try { const d = await post("/api/control", {action, ...extra}); say("topMsg", d.message || "", "ok"); return d; }
+  catch (e) { say("topMsg", e.message, "bad"); }
+  finally { load(); }
 }
 
 // ---------------------------------------------------------------- events
@@ -411,13 +628,79 @@ document.addEventListener("click", ev => {
   if (k && S) { chartKey = k.dataset.k; chartPinned = true; render(); if (k.classList.contains("tcard")) window.scrollTo({top: 0, behavior: "smooth"}); return; }
   const f = ev.target.closest(".fitem"); if (f) f.classList.toggle("open");
 });
-async function control(action) {
-  try {
-    await fetch("/api/control", {method: "POST", headers: {"Content-Type": "application/json", "X-ETF-Scanner": "1"}, body: JSON.stringify({action})});
-  } finally { load(); }
-}
 $("btnPause").onclick = () => control(S && S.status.state === "paused" ? "resume" : "pause");
 $("btnScan").onclick = () => control("scan_now");
+$("btnStart").onclick = () => control("start");
+$("btnRestart").onclick = $("bannerBtn").onclick = () => control("restart");
+$("tabs").addEventListener("click", ev => { const b = ev.target.closest("[data-tab]"); if (b) showTab(b.dataset.tab); });
+
+$("posForm").onsubmit = async ev => {
+  ev.preventDefault();
+  const f = ev.target;
+  try {
+    await post("/api/positions", {add: {ticker: f.ticker.value, price: f.price.value, shares: f.shares.value}});
+    say("posMsg", "Added " + f.ticker.value.toUpperCase() + ". The scanner prices it at its next check.", "ok"); f.reset(); load();
+  } catch (e) { say("posMsg", e.message, "bad"); }
+};
+document.addEventListener("click", async ev => {
+  const rm = ev.target.closest("[data-rm]"); if (!rm) return;
+  ev.stopPropagation();
+  try { await post("/api/positions", {remove: rm.dataset.rm}); say("posMsg", "Removed.", "ok"); load(); }
+  catch (e) { say("posMsg", e.message, "bad"); }
+}, true);
+
+$("checkForm").onsubmit = async ev => {
+  ev.preventDefault();
+  const t = ev.target.ticker.value.trim(); if (!t) return;
+  const out = $("checkOut"); out.className = "msg"; out.textContent = "Checking " + t.toUpperCase() + "… (downloads candles, takes a few seconds)";
+  try {
+    const d = await post("/api/check", {ticker: t});
+    out.innerHTML = `<pre class="verdict-${esc(d.verdict || "")}">${esc(d.lines.join("\n").replace(/:[a-z0-9_+-]+:/g, "").replace(/\*\*/g, ""))}</pre>`;
+  } catch (e) { say("checkOut", e.message, "bad"); }
+};
+
+// Settings
+const TFS = [["1h", "1 hour"], ["2h", "2 hours"], ["4h", "4 hours"], ["1d", "Daily"]];
+$("setTfs").innerHTML = TFS.map(([k, l]) => `<label><input type="checkbox" data-tf="${k}"> ${l}</label>`).join("");
+$("setDirs").innerHTML = [["bull", "Bullish"], ["bear", "Bearish"]].map(([k, l]) => `<label><input type="checkbox" data-dir="${k}"> ${l}</label>`).join("");
+function fillSettings(v) {
+  document.querySelectorAll("#dlgSettings [data-tf]").forEach(c => c.checked = (v["slack.alert_timeframes"] || []).includes(c.dataset.tf));
+  document.querySelectorAll("#dlgSettings [data-dir]").forEach(c => c.checked = (v["slack.alert_directions"] || []).includes(c.dataset.dir));
+  document.querySelectorAll("#dlgSettings [data-s]").forEach(c => c.checked = !!v[c.dataset.s]);
+  document.querySelectorAll("#dlgSettings [name=rsi]").forEach(r => r.checked = r.value === v["rules.rsi.require"]);
+}
+$("btnSettings").onclick = () => { if (S) fillSettings(S.settings); say("setMsg", ""); $("dlgSettings").showModal(); };
+$("setClose").onclick = () => $("dlgSettings").close();
+$("setSave").onclick = async () => {
+  const v = {"slack.alert_timeframes": [...document.querySelectorAll("#dlgSettings [data-tf]:checked")].map(c => c.dataset.tf),
+             "slack.alert_directions": [...document.querySelectorAll("#dlgSettings [data-dir]:checked")].map(c => c.dataset.dir),
+             "rules.rsi.require": (document.querySelector("#dlgSettings [name=rsi]:checked") || {}).value || "lead"};
+  document.querySelectorAll("#dlgSettings [data-s]").forEach(c => v[c.dataset.s] = c.checked);
+  const none = !v["slack.alert_timeframes"].length || !v["slack.alert_directions"].length;
+  try { await post("/api/settings", {values: v}); say("setMsg", none ? "Saved. No timeframe or direction is ticked, so no signal alerts will post." : "Saved. Used from the next scan.", none ? "bad" : "ok"); load(); }
+  catch (e) { say("setMsg", e.message, "bad"); }
+};
+$("setReset").onclick = async () => {
+  try { const d = await post("/api/settings", {reset: true}); fillSettings(d.settings); say("setMsg", "Back to config.yaml.", "ok"); load(); }
+  catch (e) { say("setMsg", e.message, "bad"); }
+};
+
+// ETFs to scan
+$("btnPick").onclick = () => {
+  if (!S) return;
+  const sel = S.selection;
+  $("picks").innerHTML = (S.universe || []).map(u => `<label title="${esc(u.name)}"><input type="checkbox" data-pick="${esc(u.ticker)}" ${!sel || sel.includes(u.ticker) ? "checked" : ""}> ${esc(u.ticker)} <span class="muted small">${esc(u.name)}</span></label>`).join("") || `<div class="empty">The ETF list comes from the scanner; start it first.</div>`;
+  say("pickMsg", ""); $("dlgPick").showModal();
+};
+$("pickAll").onclick = () => document.querySelectorAll("[data-pick]").forEach(c => c.checked = true);
+$("pickNone").onclick = () => document.querySelectorAll("[data-pick]").forEach(c => c.checked = false);
+$("pickClose").onclick = () => $("dlgPick").close();
+$("pickApply").onclick = async () => {
+  const all = [...document.querySelectorAll("[data-pick]")], on = all.filter(c => c.checked).map(c => c.dataset.pick);
+  if (!on.length) { say("pickMsg", "Tick at least one ETF.", "bad"); return; }
+  try { const d = await post("/api/control", {action: "tickers", tickers: on.length === all.length ? null : on}); say("pickMsg", d.message, "ok"); load(); }
+  catch (e) { say("pickMsg", e.message, "bad"); }
+};
 let resizeT; window.addEventListener("resize", () => { clearTimeout(resizeT); resizeT = setTimeout(() => S && renderChart(), 150); });
 
 async function load() {
