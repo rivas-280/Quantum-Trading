@@ -1,0 +1,1 @@
+pytest>=8.0   # tests only: .venv/Scripts/python.exe -m pytest tests -q

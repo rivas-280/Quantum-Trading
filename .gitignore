@@ -1,8 +1,16 @@
+# personal trade-history analysis (charts with P&L); keep out of git
+analysis/
 __pycache__/
 *.pyc
 .pytest_cache/
 .claude/skills/etf-signal-scanner/state/
 .claude/skills/etf-signal-scanner/data/
 .claude/skills/etf-signal-scanner/slack_webhook_url.txt
+.claude/skills/etf-signal-scanner/slack_heartbeat_webhook_url.txt
+.claude/skills/etf-signal-scanner/slack_bot_token.txt
 .claude/skills/etf-signal-scanner/.venv/
 .claude/skills/etf-signal-scanner/logs/
+.claude/skills/etf-signal-scanner/webull_credentials.yaml
+.claude/skills/etf-signal-scanner/alpaca_credentials.yaml
+webull_data_sdk.log*
+.claude/skills/etf-signal-scanner/backtest_results/
