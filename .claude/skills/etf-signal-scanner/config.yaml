@@ -8,7 +8,7 @@ interval_minutes: 15
 
 # Skip scans outside trading hours: Mon-Fri 04:00-20:00 ET with data.include_prepost,
 # otherwise 09:30-16:00 ET.
-# Pass --force to scan anyway. Exchange holidays are not detected.
+# NYSE holidays are skipped too. Pass --force to scan anyway.
 market_hours_only: true
 
 # Standalone --loop only: start each scan on an interval boundary (+ delay).

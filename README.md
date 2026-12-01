@@ -116,9 +116,9 @@ these are covered in [section 4.5](#45-other-alerts-pattern-alerts-daily-method-
 Separately from the scans, the loop posts the morning outlook on weekdays from
 08:00 ET, and a "still alive" heartbeat to `#heartbeat` every 30 minutes.
 
-Outside 04:00-20:00 ET on weekdays the scan is skipped. The first skipped scan
-of the evening posts "Stopped for the day" with the time scans resume.
-Exchange holidays are not detected.
+Outside 04:00-20:00 ET on trading days the scan is skipped, as are weekends and
+NYSE holidays. The first skipped scan of the evening posts "Stopped for the day"
+with the time scans resume.
 
 ## 3. The indicators
 
@@ -654,8 +654,8 @@ The tests run offline: VIX and market data are stubbed.
 
 ## 17. Limitations
 
-- US market hours are hard-coded (Eastern Time). Exchange holidays aren't
-  detected: scans run and find nothing.
+- US market hours are hard-coded (Eastern Time). NYSE full-day holidays are
+  skipped by rule; early 1 PM closes and one-off closures aren't known.
 - Pre-market and after-hours volume is thin, so extended-hours readings are
   noisier.
 - Webull's API has no index data, so VIX always comes from Yahoo.

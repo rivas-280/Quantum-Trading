@@ -530,6 +530,25 @@ def test_next_session_start():
     assert scan.next_session_start(fri_night, True) == dt.datetime(2026, 11, 9, 4, 0, tzinfo=ET)
     early = dt.datetime(2026, 11, 5, 3, 0, tzinfo=ET)
     assert scan.next_session_start(early, False) == dt.datetime(2026, 11, 5, 9, 30, tzinfo=ET)
+    wed_before_thanksgiving = dt.datetime(2026, 11, 25, 20, 10, tzinfo=ET)
+    assert scan.next_session_start(wed_before_thanksgiving, True) == dt.datetime(2026, 11, 27, 4, 0, tzinfo=ET)
+
+
+@pytest.mark.parametrize("year, expected", [
+    # NYSE's published schedules
+    (2026, ["01-01", "01-19", "02-16", "04-03", "05-25", "06-19", "07-03", "09-07", "11-26", "12-25"]),
+    (2027, ["01-01", "01-18", "02-15", "03-26", "05-31", "06-18", "07-05", "09-06", "11-25", "12-24"]),
+    (2028, ["01-17", "02-21", "04-14", "05-29", "06-19", "07-04", "09-04", "11-23", "12-25"]),  # Sat Jan 1 not moved
+])
+def test_market_holidays(year, expected):
+    assert sorted(d.strftime("%m-%d") for d in scan.market_holidays(year)) == expected
+
+
+def test_market_closed_on_holidays():
+    thanksgiving = dt.datetime(2026, 11, 26, 11, 0, tzinfo=ET)
+    assert not scan.market_is_open(thanksgiving)
+    assert not scan.market_is_open(thanksgiving, extended=True)
+    assert scan.market_is_open(dt.datetime(2026, 11, 27, 11, 0, tzinfo=ET))
 
 
 def fake_scan(scanned, failed):
