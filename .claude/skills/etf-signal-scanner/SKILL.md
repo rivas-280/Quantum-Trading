@@ -111,8 +111,8 @@ which waits for each bar to close and rescans every `interval_minutes`.
 When the user asks to change thresholds, timeframe, interval, tickers or rules,
 edit `config.yaml` (it is commented) rather than the script. Useful knobs:
 
-- `data.timeframes`: charts to evaluate (default `[1h, 2h, 4h, 1d]`; 2h/3h/4h are
-  built from 1h bars). `data.closed_bars_only` (default false) controls whether
+- `data.timeframes`: charts to evaluate (default `[1h, 2h, 4h, 1d]`; see
+  `include_prepost` for how intraday bars are built). `data.closed_bars_only` (default false) controls whether
   the still-forming bar counts.
 - `data.include_prepost`: true (default) = extended hours: intraday candles cover
   04:00-20:00 ET, 1h/2h/4h are built from 15m bars aligned to 04:00, and scans run

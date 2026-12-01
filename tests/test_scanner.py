@@ -378,6 +378,38 @@ def test_next_session_start():
     assert scan.next_session_start(fri_night, True) == dt.datetime(2026, 11, 9, 4, 0, tzinfo=ET)
     early = dt.datetime(2026, 11, 5, 3, 0, tzinfo=ET)
     assert scan.next_session_start(early, False) == dt.datetime(2026, 11, 5, 9, 30, tzinfo=ET)
+    wed_before_thanksgiving = dt.datetime(2026, 11, 25, 20, 10, tzinfo=ET)
+    assert scan.next_session_start(wed_before_thanksgiving, True) == dt.datetime(2026, 11, 27, 4, 0, tzinfo=ET)
+
+
+@pytest.mark.parametrize("year, expected", [
+    # NYSE's published schedules
+    (2026, ["01-01", "01-19", "02-16", "04-03", "05-25", "06-19", "07-03", "09-07", "11-26", "12-25"]),
+    (2027, ["01-01", "01-18", "02-15", "03-26", "05-31", "06-18", "07-05", "09-06", "11-25", "12-24"]),
+    (2028, ["01-17", "02-21", "04-14", "05-29", "06-19", "07-04", "09-04", "11-23", "12-25"]),  # Sat Jan 1 not moved
+])
+def test_market_holidays(year, expected):
+    assert sorted(d.strftime("%m-%d") for d in scan.market_holidays(year)) == expected
+
+
+def test_market_closed_on_holidays():
+    thanksgiving = dt.datetime(2026, 11, 26, 11, 0, tzinfo=ET)
+    assert not scan.market_is_open(thanksgiving)
+    assert not scan.market_is_open(thanksgiving, extended=True)
+    assert scan.market_is_open(dt.datetime(2026, 11, 27, 11, 0, tzinfo=ET))
+
+
+def test_state_file_with_unknown_level(cfg, tmp_path, monkeypatch):
+    monkeypatch.setattr(scan, "STATE_FILE", tmp_path / "last_scan.json")
+    (tmp_path / "last_scan.json").write_text(json.dumps(
+        {"active": {"SOXX:bull:1h": {"level": "OLD", "last_seen": "2026-11-05T10:00:00-05:00"}}}))
+    res = {"bull": {"level": "SIGNAL", "met": 4, "enabled": 4, "conditions": {}, "details": {}},
+           "bear": {"level": None, "met": 0, "enabled": 4, "conditions": {}, "details": {}},
+           "indicators": {}, "last_bar": "2026-11-05T10:00:00-05:00"}
+    s = {"results": [{"ticker": "SOXX", "name": "Semis", "price": 1.0, "trade_bull": [], "trade_bear": [],
+                      "timeframes": {"1h": res}}]}
+    scan.apply_state(s, cfg, True, dt.datetime(2026, 11, 5, 10, 15, tzinfo=ET))
+    assert s["alerts"][0]["new"] is True
 
 
 def fake_scan(scanned, failed):
@@ -388,7 +420,9 @@ def fake_scan(scanned, failed):
 
 def test_status_stop_outage_and_recovery(cfg, tmp_path, monkeypatch):
     monkeypatch.setattr(scan, "STATUS_FILE", tmp_path / "status.json")
-    t = lambda h, m: dt.datetime(2026, 11, 6, h, m, tzinfo=ET)   # Friday
+    def t(h, m):
+        return dt.datetime(2026, 11, 6, h, m, tzinfo=ET)   # Friday
+
     assert scan.update_status(t(19, 46), cfg, fake_scan(30, 0)) == []          # running, healthy
     out = scan.update_status(t(19, 46), cfg, fake_scan(5, 25))
     assert len(out) == 1 and "isn't getting market data" in out[0] and "25 of 30" in out[0]
@@ -462,7 +496,9 @@ def test_post_to_slack_and_deliver(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://hooks.slack.com/env")
     assert scan.webhook_url() == "https://hooks.slack.com/env"
     args.post_slack = False
-    sent.clear(); scan.deliver(s, args); assert sent == []
+    sent.clear()
+    scan.deliver(s, args)
+    assert sent == []
 
 
 def test_lifecycle_and_announce(cfg, monkeypatch, tmp_path, capsys):

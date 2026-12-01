@@ -28,6 +28,7 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import json
 import math
@@ -225,7 +226,7 @@ def _recent(mask: pd.Series, window: int) -> bool:
 
 def evaluate_direction(df: pd.DataFrame, direction: str, cfg: dict) -> dict:
     rules = cfg["rules"]
-    window = max(1, int(rules.get("window_bars", 3)))
+    window = max(1, int(rules.get("window_bars", 1)))
     rsi_lengths = [int(x) for x in cfg["indicators"]["rsi"]["lengths"]]
     bull = direction == "bull"
     conditions: dict[str, bool] = {}
@@ -269,13 +270,12 @@ def evaluate_direction(df: pd.DataFrame, direction: str, cfg: dict) -> dict:
                 mask = (df["close"] < df["bb_lower"]) & (df["close"].shift() >= df["bb_lower"].shift())
             else:
                 mask = df["low"] < df["bb_lower"]
+        elif mode == "close":
+            mask = df["close"] > df["bb_upper"]
+        elif mode == "cross":
+            mask = (df["close"] > df["bb_upper"]) & (df["close"].shift() <= df["bb_upper"].shift())
         else:
-            if mode == "close":
-                mask = df["close"] > df["bb_upper"]
-            elif mode == "cross":
-                mask = (df["close"] > df["bb_upper"]) & (df["close"].shift() <= df["bb_upper"].shift())
-            else:
-                mask = df["high"] > df["bb_upper"]
+            mask = df["high"] > df["bb_upper"]
         conditions["bollinger"] = _recent(mask, window)
 
     met = sum(conditions.values())
@@ -430,8 +430,8 @@ def _etfs(spec, inverse: bool) -> list[dict]:
     """Accept {TICKER: leverage} or [TICKER, ...] and label each fund."""
     items = spec.items() if isinstance(spec, dict) else ((t, None) for t in (spec or []))
     out = []
-    for ticker, lev in items:
-        lev = None if lev is None else -abs(float(lev)) if inverse else abs(float(lev))
+    for ticker, raw in items:
+        lev = None if raw is None else -abs(float(raw)) if inverse else abs(float(raw))
         out.append({"ticker": ticker, "leverage": lev,
                     "type": "inverse leveraged" if inverse else "leveraged"})
     return out
@@ -478,10 +478,62 @@ def build_targets(cfg: dict, only: set[str] | None) -> list[dict]:
 # Scan
 # =========================================================================
 
+def _easter(year: int) -> dt.date:
+    """Gregorian Easter Sunday (anonymous Gregorian algorithm)."""
+    a, b, c = year % 19, year // 100, year % 100
+    d, e = divmod(b, 4)
+    g = (8 * b + 13) // 25
+    h = (19 * a + b - d - g + 15) % 30
+    i, k = divmod(c, 4)
+    l = (32 + 2 * e + 2 * i - h - k) % 7  # noqa: E741
+    m = (a + 11 * h + 19 * l) // 433
+    month, day = divmod(h + l - 7 * m + 114, 31)
+    return dt.date(year, month, day + 1)
+
+
+def _nth_weekday(year: int, month: int, weekday: int, n: int) -> dt.date:
+    """n-th `weekday` (Mon=0) of the month; n=-1 for the last one."""
+    if n > 0:
+        first = dt.date(year, month, 1)
+        return first + dt.timedelta(days=(weekday - first.weekday()) % 7 + 7 * (n - 1))
+    last = dt.date(year + month // 12, month % 12 + 1, 1) - dt.timedelta(days=1)
+    return last - dt.timedelta(days=(last.weekday() - weekday) % 7)
+
+
+def _observed(day: dt.date) -> dt.date:
+    """Saturday holidays are observed Friday, Sunday ones Monday."""
+    return day + dt.timedelta(days={5: -1, 6: 1}.get(day.weekday(), 0))
+
+
+def market_holidays(year: int) -> set[dt.date]:
+    """NYSE full-day closures by the standard rules (one-off closures, such as
+    national days of mourning, aren't known)."""
+    days = {
+        _nth_weekday(year, 1, 0, 3),            # Martin Luther King Jr. Day
+        _nth_weekday(year, 2, 0, 3),            # Washington's Birthday
+        _easter(year) - dt.timedelta(days=2),   # Good Friday
+        _nth_weekday(year, 5, 0, -1),           # Memorial Day
+        _observed(dt.date(year, 7, 4)),         # Independence Day
+        _nth_weekday(year, 9, 0, 1),            # Labor Day
+        _nth_weekday(year, 11, 3, 4),           # Thanksgiving
+        _observed(dt.date(year, 12, 25)),       # Christmas
+    }
+    if year >= 2022:
+        days.add(_observed(dt.date(year, 6, 19)))   # Juneteenth
+    new_year = dt.date(year, 1, 1)
+    if new_year.weekday() != 5:   # NYSE doesn't move a Saturday New Year's Day to Dec 31
+        days.add(_observed(new_year))
+    return days
+
+
+def is_trading_day(day: dt.date) -> bool:
+    return day.weekday() < 5 and day not in market_holidays(day.year)
+
+
 def market_is_open(now: dt.datetime, extended: bool = False) -> bool:
-    """Weekday 09:30-16:05 ET, or 04:00-20:05 with extended hours."""
+    """Trading day 09:30-16:05 ET, or 04:00-20:05 with extended hours."""
     now = now.astimezone(ET)
-    if now.weekday() >= 5:
+    if not is_trading_day(now.date()):
         return False
     open_, close = (EXT_OPEN, EXT_CLOSE) if extended else (SESSION_OPEN, SESSION_CLOSE)
     last = (dt.datetime.combine(now.date(), close) + dt.timedelta(minutes=5)).time()
@@ -546,8 +598,6 @@ def run_scan(cfg: dict, only: set[str] | None, now: dt.datetime) -> dict:
         t = target["ticker"]
         try:
             per_tf = load_bars(t, timeframes, data_cfg, session)
-        except SystemExit:
-            raise
         except Exception as exc:
             errors.append({"ticker": t, "error": f"{type(exc).__name__}: {exc}"})
             continue
@@ -631,7 +681,7 @@ def apply_state(scan: dict, cfg: dict, use_state: bool, now: dt.datetime) -> Non
             for tf, level in triggers.items():
                 key = f"{res['ticker']}:{direction}:{tf}"
                 prior = previous.get(key)
-                is_new = prior is None or LEVEL_RANK[level] > LEVEL_RANK[prior.get("level")]
+                is_new = prior is None or LEVEL_RANK[level] > LEVEL_RANK.get(prior.get("level"), 0)
                 if is_new:
                     new_tfs.append(tf)
                 active[key] = {"level": level, "last_seen": stamp,
@@ -772,7 +822,7 @@ def format_text(scan: dict, cfg: dict, show_all: bool) -> str:
         f"[{rules['rsi'].get('require', 'all')}]  StochRSI({s['smooth_k']},{s['smooth_d']},{s['rsi_length']},{s['stoch_length']}) "
         f"<{rules['stochrsi']['oversold']}/>{rules['stochrsi']['overbought']} [{rules['stochrsi'].get('line', 'both')}]  "
         f"MACD({m['fast']},{m['slow']},{m['signal']})  BB({b['length']},{b['stddev']}) [{rules['bollinger'].get('mode', 'touch')}]  "
-        f"window={rules.get('window_bars', 3)} bars",
+        f"window={rules.get('window_bars', 1)} bars",
         "",
     ]
     for direction, title in (("bull", "BULLISH  (oversold, MACD turning up, lower-band pierce)"),
@@ -843,13 +893,13 @@ def seconds_until_next_run(now: dt.datetime, interval_min: int, align: bool, del
 
 
 def next_session_start(now: dt.datetime, extended: bool) -> dt.datetime:
-    """Next weekday session open after `now` (exchange holidays not detected)."""
+    """Next trading-day session open after `now` (skips weekends and NYSE holidays)."""
     open_ = EXT_OPEN if extended else SESSION_OPEN
     now = now.astimezone(ET)
     day = now.date()
     while True:
         start = dt.datetime.combine(day, open_, tzinfo=ET)
-        if start > now and start.weekday() < 5:
+        if start > now and is_trading_day(day):
             return start
         day += dt.timedelta(days=1)
 
@@ -879,7 +929,7 @@ def update_status(now: dt.datetime, cfg: dict, scan: dict | None) -> list[str]:
             msgs.append(
                 f":octagonal_sign: **ETF scanner stopped for the day** · {now_et:%a %b %d %H:%M} ET, "
                 f"outside scan hours ({hours}). Last scan {last_txt} ET. "
-                f"Next scans start {nxt:%a %b %d %H:%M} ET (exchange holidays aren't detected).")
+                f"Next scans start {nxt:%a %b %d %H:%M} ET.")
             st.update(running=False, stopped_at=now_et.isoformat(timespec="seconds"))
     else:
         failures = sum(1 for e in scan["errors"] if not e.get("timeframe"))
@@ -1052,10 +1102,8 @@ def main(argv=None) -> int:
                    help="post the started/stopped status message via the webhook and exit")
     args = p.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):   # Windows consoles default to cp1252
-        try:
+        with contextlib.suppress(AttributeError, ValueError):
             stream.reconfigure(encoding="utf-8", errors="replace")
-        except (AttributeError, ValueError):
-            pass
 
     cfg = load_config(args.config)
     if args.timeframes:
