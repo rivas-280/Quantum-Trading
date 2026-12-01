@@ -2850,10 +2850,14 @@ def main(argv=None) -> int:
         if args.alpaca_keys:
             import getpass
             key = input("Alpaca API key ID: ").strip()
-            secret = getpass.getpass("Alpaca API secret key (hidden): ").strip()
+            paste = "right-click to paste, " if os.name == "nt" else ""
+            secret = getpass.getpass(f"Alpaca API secret key (hidden: {paste}nothing shows; then Enter): ").strip()
             if not key or not secret:
-                print("Nothing saved: both are needed.", file=sys.stderr)
+                print("Nothing saved: both are needed." + (" On Windows, Ctrl+V doesn't paste into the hidden "
+                      "prompt: right-click instead, or put key_id / secret_key in alpaca_credentials.yaml "
+                      "with Notepad and run --alpaca-check." if os.name == "nt" else ""), file=sys.stderr)
                 return 1
+            print(f"Got a {len(key)}-character key ID and a {len(secret)}-character secret; testing them...")
             old = al.CREDENTIALS_FILE.read_text() if al.CREDENTIALS_FILE.exists() else None
             al.save_credentials(key, secret)
         try:
