@@ -112,6 +112,8 @@ thresholds, lengths, timeframes, the loop interval and the ticker universe
    token) describe the chart for each alert; via the connector, post the text messages only.
    The morning market outlook (monthly + weekly, `scan.py --outlook`) is posted by the
    Windows scanner itself on weekday mornings; don't post it from a scan report.
+   Fed liquidity events (`scan.py --fed`, scripts/fed_liquidity.py) are posted by
+   the Windows scanner too; trade alerts already carry the Fed line, so don't add one.
    Never post when the market is closed or when `notify` is null.
 
 5. Do not place trades or tell the user to buy anything. Present setups as

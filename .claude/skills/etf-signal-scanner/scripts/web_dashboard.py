@@ -44,6 +44,7 @@ POSITIONS_FILE = STATE / "positions.json"
 ACCOUNT_FILE = STATE / "account.json"
 FEED_FILE = STATE / "alert_feed.jsonl"
 SETTINGS_FILE = STATE / "settings.json"
+FED_FILE = STATE / "fed_liquidity.json"
 CONFIG_FILE = SKILL_DIR / "config.yaml"
 ET = ZoneInfo("America/New_York")
 DEFAULT_PORT = 8765
@@ -253,6 +254,17 @@ def restart_later(asked: float) -> None:
             return                               # it didn't stop: Health shows it still running
 
 
+def fed_summary(fed: dict) -> dict | None:
+    """What the page shows of the Fed liquidity tracker (state/fed_liquidity.json), without the raw series."""
+    if not fed:
+        return None
+    keep = ("checked_at", "ok_at", "errors", "latest", "net_liquidity", "regime", "next_fomc", "blackout")
+    out = {k: fed.get(k) for k in keep}
+    out["events"] = [{k: e.get(k) for k in ("at", "title", "detail", "impact", "kind", "source", "link")}
+                     for e in (fed.get("events") or [])[:15]]
+    return out
+
+
 def build_state(now: dt.datetime | None = None) -> dict:
     now = now or dt.datetime.now(tz=ET)
     d, control = read_json(DASHBOARD_FILE), read_json(CONTROL_FILE)
@@ -276,6 +288,7 @@ def build_state(now: dt.datetime | None = None) -> dict:
         "positions_checked": d.get("positions_checked"),
         "account": acct,
         "outlook": d.get("outlook"),
+        "fed": fed_summary(read_json(FED_FILE)),
         "feed": read_feed(),
         "universe": universe,
         "selection": core.chosen_tickers(control, universe),

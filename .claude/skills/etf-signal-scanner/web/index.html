@@ -34,12 +34,12 @@
   button.primary:hover { filter: brightness(1.08); }
   button:disabled { opacity: .5; cursor: default; }
 
-  .kpis { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 14px; margin-bottom: 16px; }
+  .kpis { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 14px; margin-bottom: 16px; }
   .kpi { background: var(--panel); border: 1px solid var(--line); border-radius: 16px; padding: 16px 18px; min-height: 96px; }
   .kpi .cap { color: var(--muted); font-size: 12.5px; display: flex; justify-content: space-between; }
   .kpi .val { font-size: 26px; font-weight: 650; margin-top: 6px; font-variant-numeric: tabular-nums; letter-spacing: -.3px; }
   .kpi .sub { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
-  .up { color: var(--good); } .down { color: var(--bad); }
+  .up { color: var(--good); } .down { color: var(--bad); } .warn { color: var(--warn); }
 
   .layout { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 16px; align-items: start; }
   .card { background: var(--panel); border: 1px solid var(--line); border-radius: 18px; padding: 18px 20px; }
@@ -110,6 +110,15 @@
   .fitem .h { font-size: 13px; margin-top: 2px; }
   .fitem pre { white-space: pre-wrap; font: 12px/1.45 inherit; color: var(--muted); margin: 6px 0 0; display: none; }
   .fitem.open pre { display: block; }
+  .fed .regime { display: flex; align-items: baseline; gap: 10px; }
+  .fed .regime .bigval { font-size: 24px; }
+  .fed .comp { display: grid; grid-template-columns: 1fr auto auto; gap: 3px 10px; font-size: 12.5px; margin-top: 10px; font-variant-numeric: tabular-nums; }
+  .fed .comp span:nth-child(3n+1) { color: var(--muted); }
+  .fed .ev { padding: 8px 0; border-top: 1px solid var(--grid); font-size: 12.5px; }
+  .fed .ev .k { font-size: 11px; color: var(--muted); display: flex; justify-content: space-between; }
+  .fed .ev a { color: var(--muted); }
+  .fed .fomc { margin-top: 10px; padding: 8px 10px; border-radius: 10px; background: var(--panel2); font-size: 12.5px; }
+  .fed .fomc.soon { background: rgba(227,179,65,.14); color: var(--warn); }
   .empty { color: var(--faint); font-size: 13px; padding: 10px 0; }
   .note { color: var(--muted); font-size: 12.5px; margin-top: 8px; }
   .err { color: #ff8d90; }
@@ -227,6 +236,10 @@
         </form>
         <div class="msg" id="posMsg">Positions you add here get the same −10% loss alerts as Webull ones.</div>
       </div>
+      <div class="card fed" id="fedCard">
+        <div class="head"><h2>Fed liquidity</h2><span class="spacer"></span><span class="muted small" id="fedNote"></span></div>
+        <div id="fed"><div class="empty">Waiting for the scanner's first Fed check (balance sheet, TGA, reverse repo, FOMC).</div></div>
+      </div>
       <div class="card checkout">
         <div class="head"><h2>Check before buying</h2><span class="spacer"></span><span class="muted small">which way the 4h chart leans</span></div>
         <form class="form" id="checkForm" style="grid-template-columns: 1fr auto; margin-top: 0" autocomplete="off">
@@ -291,6 +304,8 @@
   <h4>Other messages</h4>
   <label><input type="checkbox" data-s="outlook.enabled"> Morning market outlook (weekdays 08:00 ET)</label>
   <label><input type="checkbox" data-s="heartbeat.enabled"> Heartbeat every 30 minutes</label>
+  <label><input type="checkbox" data-s="fed.enabled"> Track Fed liquidity (balance sheet, TGA, reverse repo, FOMC)</label>
+  <label><input type="checkbox" data-s="fed.post_slack"> Post Fed liquidity events to Slack</label>
   <div class="foot"><button class="primary" id="setSave">Save</button><button id="setReset">Reset to config.yaml</button><button id="setClose">Close</button><span class="msg" id="setMsg"></span></div>
 </dialog>
 
@@ -680,9 +695,47 @@ function renderKpis() {
     ["Open P&L", `<span class="${cls(k.open_pnl)}">${signed(k.open_pnl)}</span>`, `${k.positions} position${k.positions === 1 ? "" : "s"} · ${money(k.invested, 0)} invested`],
     ["Cash", money(k.cash, 0), k.cash != null && k.account_value ? `${(k.cash / k.account_value * 100).toFixed(0)}% of the account` : "from Webull"],
     ["Bearish 4h setups", String(k.setups), k.setups ? "trade plans below" : "none on the last 4h candle"],
+    fedTile(),
     ["Signals", `${k.signals} <span class="muted" style="font-size:15px">/ ${k.watches} watch</span>`, `${k.tickers} ETFs scanned`],
   ];
   $("kpis").innerHTML = tiles.map(([c, v, s]) => `<div class="kpi"><div class="cap">${c}</div><div class="val">${v}</div><div class="sub">${s}</div></div>`).join("");
+}
+
+const bil = v => v == null ? "—" : Math.abs(v) >= 1000 ? "$" + (v / 1000).toFixed(2) + "T" : Math.abs(v) >= 100 ? "$" + Math.round(v) + "B" : "$" + (+v.toFixed(1)) + "B";
+const sbil = v => v == null ? "—" : (v >= 0 ? "+" : "−") + bil(Math.abs(v));
+const REGIME = {EXPANDING: ["b-bull", "Expanding"], DRAINING: ["b-bear", "Draining"], NEUTRAL: ["b-neutral", "Neutral"], UNKNOWN: ["b-neutral", "—"]};
+function fomcText(n) {
+  if (!n) return "";
+  const d = new Date(n.at), soon = n.hours <= 48;
+  const day = n.days === 0 ? "today" : n.days === 1 ? "tomorrow" : d.toLocaleDateString("en-US", {...ET, weekday: "short", month: "short", day: "numeric"});
+  return {text: `FOMC decision ${day} 2:00 PM ET` + (n.days > 1 ? ` · in ${n.days} days` : ""), soon};
+}
+function fedTile() {
+  const f = S.fed;
+  if (!f) return ["Fed liquidity", "—", "first check pending"];
+  const r = f.regime || {}, [c, label] = REGIME[r.regime] || REGIME.UNKNOWN, n = fomcText(f.next_fomc);
+  return ["Fed liquidity", `<span class="${c === "b-bull" ? "up" : c === "b-bear" ? "down" : ""}">${label}</span>`,
+    (r.change_b != null ? `${sbil(r.change_b)} in ${r.weeks} wks` : "") + (n ? (r.change_b != null ? " · " : "") + `<span class="${n.soon ? "warn" : ""}">FOMC ${n.days === 0 ? "today 2 PM" : n.days === 1 ? "tomorrow 2 PM" : "in " + n.days + " days"}</span>` : "")];
+}
+function renderFed() {
+  const f = S.fed;
+  if (!f) return;
+  const r = f.regime || {}, [c, label] = REGIME[r.regime] || REGIME.UNKNOWN, net = f.net_liquidity || [];
+  const last = net.length ? net[net.length - 1] : null, n = fomcText(f.next_fomc);
+  const errs = Object.entries(f.errors || {}).map(([k, v]) => `${k === "fred" ? "FRED" : "Fed press releases"}: ${v}`);
+  $("fedNote").textContent = f.checked_at ? "checked " + ago(f.checked_at) : "";
+  const rows = Object.values(f.latest || {}).map(x => `<span>${esc(x.label)}</span><b>${bil(x.value_b)}</b><span class="${x.change_b == null ? "muted" : ""}">${x.change_b == null ? "" : sbil(x.change_b)}</span>`).join("");
+  const ev = (f.events || []).slice(0, 8).map(e => `<div class="ev"><div class="k"><span>${esc(e.kind)}${e.impact === "adds" ? " · adds liquidity" : e.impact === "drains" ? " · drains liquidity" : ""}</span><span>${esc(when(e.at, true))}</span></div>
+      <div class="${e.impact === "adds" ? "up" : e.impact === "drains" ? "down" : ""}">${esc(e.title)}</div>${e.link ? `<a href="${esc(e.link)}" target="_blank" rel="noopener">${esc(e.source || "source")}</a>` : ""}</div>`).join("");
+  $("fed").innerHTML = `<div class="regime"><div><div class="muted small">Net liquidity${last ? " · week of " + esc(last[0]) : ""}</div><div class="bigval">${last ? bil(last[1]) : "—"}</div></div>
+      <span class="badge ${c}">${label}${r.change_b != null ? " " + sbil(r.change_b) + " / " + r.weeks + "w" : ""}</span></div>
+    <div class="spark">${sparkSVG(net.map(p => p[1]), r.regime === "DRAINING" ? "var(--bad)" : r.regime === "EXPANDING" ? "var(--good)" : "var(--accent)")}</div>
+    <div class="muted small">Balance sheet − Treasury account − reverse repo</div>
+    ${rows ? `<div class="comp">${rows}</div>` : ""}
+    ${n ? `<div class="fomc${n.soon ? " soon" : ""}">${esc(n.text)}</div>` : ""}
+    ${f.blackout ? `<div class="warnline">Trade alerts held until ${esc(when(f.blackout.until, true))} (fed.blackout)</div>` : ""}
+    ${errs.map(e => `<div class="note err">${esc(e)}</div>`).join("")}
+    <div style="margin-top:8px">${ev || '<div class="empty">No liquidity events yet.</div>'}</div>`;
 }
 
 function renderPositions() {
@@ -744,7 +797,7 @@ function render() {
   const rows = interesting();
   $("watch").innerHTML = rows.length ? rows.map(watchCard).join("") : `<div class="card empty">No scan results yet.</div>`;
   $("watchNote").textContent = rows.length ? "most active first · ▲▼ = which way each timeframe leans" : "";
-  renderPositions(); renderFeed(); renderEnded();
+  renderPositions(); renderFed(); renderFeed(); renderEnded();
   if (tab === "health") renderHealth();
 }
 
