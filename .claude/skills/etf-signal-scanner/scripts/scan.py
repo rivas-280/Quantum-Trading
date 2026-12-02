@@ -2583,8 +2583,7 @@ def _held(opened: str | None, now: dt.datetime) -> str:
 def position_alert_message(p: dict, level: float) -> str:
     lines = [f":warning: **{p['ticker']} position down {-p['change_pct']:.1f}%** · passed -{level:g}% · "
              f"paid ${p['entry']:,.2f}, now ${p['price']:,.2f}"
-             + (f" · {p['held']} held" if p.get("held") else "")
-             + (f" · about -${abs(p['pnl']):,.0f}" if p.get("pnl") is not None else "")]
+             + (f" · {p['held']} held" if p.get("held") else "")]
     c = p.get("check")
     if c:
         your_way = "upside" if c["direction"] == "bull" else "downside"
