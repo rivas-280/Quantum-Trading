@@ -38,6 +38,29 @@ def test_parse_accounts_and_balance():
     assert wa.parse_balance(nested) == {"account_value": 18000.0, "cash": 50.0}
 
 
+def test_fetch_picks_the_account_that_holds_positions(monkeypatch):
+    accounts = [{"account_id": "CASH1", "account_class": "INDIVIDUAL_CASH"},
+                {"account_id": "FUT2", "account_type": "MARGIN", "account_class": "FUTURES"},
+                {"account_id": "MRG3", "account_class": "INDIVIDUAL_MARGIN"}]
+    assert wa.stock_accounts_first(accounts) == ["CASH1", "MRG3", "FUT2"]
+    held = {"MRG3": [{"symbol": "SOXS", "instrument_type": "EQUITY", "quantity": "79", "cost_price": "20"}]}
+    calls = []
+
+    class V2:
+        get_account_list = staticmethod(lambda: accounts)
+        get_account_position = staticmethod(lambda a: calls.append(a) or held.get(a, []))
+        get_account_balance = staticmethod(lambda a: {"total_asset": "2600" if a == "MRG3" else "0"})
+
+    monkeypatch.setattr(wa, "trade_client", lambda: type("TC", (), {"account_v2": V2})())
+    monkeypatch.setattr(wa.time, "sleep", lambda s: None)
+    got = wa.fetch()
+    assert calls == ["CASH1", "MRG3"]          # futures never asked; stops at the first with holdings
+    assert got["account_id_suffix"] == "MRG3" and got["account_value"] == 2600.0
+    assert [p["ticker"] for p in got["positions"]] == ["SOXS"]
+    held.clear()
+    assert wa.fetch()["account_id_suffix"] == "ASH1"   # nothing held anywhere: first stock account
+
+
 def test_field_names_never_include_values():
     names = wa.field_names([{"symbol": "SECRET", "nested": {"cost_price": 1}}])
     assert names == ["[].symbol", "[].nested", "[].nested.cost_price"]

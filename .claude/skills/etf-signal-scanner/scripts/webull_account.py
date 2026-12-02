@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+import time
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -94,6 +95,16 @@ def parse_accounts(body) -> list[str]:
         if aid and str(aid) not in ids:
             ids.append(str(aid))
     return ids
+
+
+def stock_accounts_first(body) -> list[str]:
+    """Account ids with futures / crypto / option-only accounts last: those can't hold the ETFs the scanner tracks."""
+    rows = _records(body)
+    other = {str(r.get("account_id") or r.get("accountId") or r.get("id")) for r in rows
+             if any(k in str(r.get("account_class") or r.get("account_type") or "").upper()
+                    for k in ("FUTURE", "CRYPTO", "OPTION"))}
+    ids = parse_accounts(body)
+    return [a for a in ids if a not in other] + [a for a in ids if a in other]
 
 
 def parse_positions(body) -> list[dict]:
@@ -202,21 +213,29 @@ def _call(fn, *args):
 
 
 def fetch(account_id: str | None = None, show_fields: bool = False) -> dict:
-    """Positions and balance of one account (the first one unless account_id is given)."""
+    """Positions and balance of one account: account_id if given, else the first stock
+    account that holds positions (else the first stock account)."""
     tc = trade_client()
     raw: dict = {}
     if account_id:
         accounts = [str(account_id)]
     else:
         raw["accounts"] = _call(tc.account_v2.get_account_list)
-        accounts = parse_accounts(raw["accounts"])
+        accounts = stock_accounts_first(raw["accounts"])
         if not accounts:
             raw["subscriptions"] = _call(tc.account.get_app_subscriptions)
-            accounts = parse_accounts(raw["subscriptions"])
+            accounts = stock_accounts_first(raw["subscriptions"])
     if not accounts:
         raise AccountError("Webull returned no accounts for this App Key")
     aid = accounts[0]
-    raw["positions"] = _call(tc.account_v2.get_account_position, aid)
+    for i, cand in enumerate(accounts[:4]):    # a key can see e.g. an empty cash account before the margin one
+        if i:
+            time.sleep(1)                      # Webull answers TOO_MANY_REQUESTS to quick bursts
+        body = _call(tc.account_v2.get_account_position, cand)
+        if i == 0 or _records(body):
+            aid, raw["positions"] = cand, body
+        if _records(body):
+            break
     raw["balance"] = _call(tc.account_v2.get_account_balance, aid)
     out = {"account_id_suffix": aid[-4:], "accounts": len(accounts),
            "positions": parse_positions(raw["positions"]), **parse_balance(raw["balance"])}

@@ -347,7 +347,7 @@ positions:
 webull_account:
   enabled: false
   sync_minutes: 15
-  account_id: null      # null = the first account Webull lists
+  account_id: null      # null = the first stock account that holds positions
 
 # ---------------------------------------------------------------- universe
 # underlying = what gets scanned.
