@@ -688,7 +688,7 @@ function renderKpis() {
 function renderPositions() {
   const a = S.account, k = S.kpis;
   $("acct").innerHTML = `<div class="muted small">Account value</div><div class="bigval">${money(k.account_value, 0)}</div>
-    <div class="row2"><span>Cash ${money(k.cash, 0)}</span><span>${a.synced_at ? "Webull synced " + esc(ago(a.synced_at)) : "Webull sync off"}</span></div>
+    <div class="row2"><span>Cash ${money(k.cash, 0)}</span><span>${a.synced_at ? "Webull " + (a.label ? esc(a.label) + " · " : "") + "synced " + esc(ago(a.synced_at)) : "Webull sync off"}</span></div>
     ${a.error ? `<div class="note err">${esc(a.error)}</div>` : ""}`;
   const ps = S.positions || [];
   $("posNote").textContent = S.positions_checked ? "priced " + ago(S.positions_checked) : "";

@@ -63,6 +63,9 @@ def test_merge_positions_replaces_manual_duplicates_and_keeps_opened():
 def files(tmp_path, monkeypatch):
     monkeypatch.setattr(scan, "POSITIONS_FILE", tmp_path / "positions.json")
     monkeypatch.setattr(scan, "ACCOUNT_FILE", tmp_path / "account.json")
+    import webull_source
+    (tmp_path / "webull_credentials.yaml").write_text("app_key: k\napp_secret: s\n")      # dummy, never sent
+    monkeypatch.setattr(webull_source, "CREDENTIALS_FILE", tmp_path / "webull_credentials.yaml")
     return tmp_path
 
 
@@ -112,4 +115,95 @@ def test_cli_prints_positions_without_saving(files, monkeypatch, capsys):
 def test_trade_plan_sizes_in_dollars_from_synced_account(files, tmp_path, monkeypatch):
     scan.write_json_atomic(scan.ACCOUNT_FILE, {"account_value": 20000.0})
     cfg = scan.load_config(SKILL / "config.yaml")
-    assert cfg["webull_account"]["enabled"] is False and scan.account_value(cfg) == 20000.0
+    assert cfg["webull_account"]["enabled"] is True and scan.account_value(cfg) == 20000.0
+
+
+class _Res:
+    def __init__(self, body, status=200):
+        self._body, self.status_code = body, status
+
+    def json(self):
+        return self._body
+
+
+class _FakeTrade:
+    """Three accounts like a real key: cash (empty), futures (empty), margin (holdings)."""
+
+    def __init__(self, calls, limited=0):
+        accounts = [{"account_id": "A0001", "account_type": "CASH", "account_label": "Individual Cash"},
+                    {"account_id": "F0002", "account_type": "MARGIN", "account_class": "FUTURES", "account_label": "Futures"},
+                    {"account_id": "M0003", "account_type": "MARGIN", "account_label": "Individual Margin"}]
+        holdings = {"M0003": [{"symbol": "SOXS", "instrument_type": "EQUITY", "quantity": "79", "cost": "1500",
+                               "cost_price": "18.99", "last_price": "18.40", "market_value": "1453.6"},
+                              {"symbol": "SPY", "instrument_type": "EQUITY", "quantity": "0.0016", "cost_price": "600"}]}
+        balances = {"M0003": {"total_net_liquidation_value": "2600.92", "total_cash_balance": "-881.79"}}
+        self.limited = limited
+
+        def positions(aid):
+            calls.append(("positions", aid))
+            if self.limited:
+                self.limited -= 1
+                raise RuntimeError("TOO_MANY_REQUESTS: slow down")
+            return _Res(holdings.get(aid, []))
+
+        def balance(aid):
+            calls.append(("balance", aid))
+            return _Res(balances.get(aid, {"total_net_liquidation_value": "0", "total_cash_balance": "0"}))
+
+        self.account_v2 = type("V2", (), {})()
+        self.account_v2.get_account_list = lambda: calls.append(("list",)) or _Res(accounts)
+        self.account_v2.get_account_position = positions
+        self.account_v2.get_account_balance = balance
+
+
+@pytest.fixture
+def fake_trade(monkeypatch):
+    calls = []
+    holder = {}
+    monkeypatch.setattr(wa, "trade_client", lambda *a, **k: holder.setdefault("tc", _FakeTrade(calls)))
+    monkeypatch.setattr(wa.time, "sleep", lambda s: None)
+    monkeypatch.setattr(wa, "_preferred", None)
+    return calls, holder
+
+
+def test_fetch_picks_the_account_with_holdings_and_skips_futures(fake_trade):
+    calls, _ = fake_trade
+    got = wa.fetch()
+    assert got["account_id_suffix"] == "0003" and got["account_label"] == "Individual Margin"
+    assert got["account_value"] == 2600.92 and got["cash"] == -881.79
+    assert [(p["ticker"], p["shares"], p["cost"]) for p in got["positions"]] == [("SOXS", 79.0, 18.99)]   # SPY dust dropped
+    assert ("positions", "F0002") not in calls                             # futures account never read
+    assert [c["suffix"] for c in got["checked"]] == ["0001", "0003"]
+    calls.clear()
+    wa.fetch()                                                             # remembered: straight to the margin account
+    assert calls == [("list",), ("positions", "M0003"), ("balance", "M0003")]
+
+
+def test_fetch_with_account_id_reads_only_that_one(fake_trade):
+    calls, _ = fake_trade
+    got = wa.fetch("A0001")
+    assert got["positions"] == [] and calls == [("positions", "A0001"), ("balance", "A0001")]
+
+
+def test_fetch_retries_when_rate_limited(fake_trade):
+    calls, holder = fake_trade
+    holder["tc"] = _FakeTrade(calls, limited=1)
+    assert wa.fetch()["account_id_suffix"] == "0003"
+
+
+def test_pick_account_without_holdings_takes_the_largest():
+    got = wa.pick_account([{"id": "1", "positions": [], "account_value": 0.0},
+                           {"id": "2", "positions": [], "account_value": 50.0}])
+    assert got["id"] == "2" and wa.pick_account([]) is None
+
+
+def test_parse_balance_reads_total_net_liquidation_value():
+    assert wa.parse_balance({"total_net_liquidation_value": "2600.92", "total_cash_balance": "-881.79",
+                             "account_currency_assets": [{"net_liquidation_value": "1"}]}) == \
+        {"account_value": 2600.92, "cash": -881.79}
+
+
+def test_sync_skips_quietly_without_a_webull_key(files, monkeypatch):
+    (files / "webull_credentials.yaml").unlink()
+    monkeypatch.setattr(wa, "fetch", lambda *a, **k: pytest.fail("must not call Webull"))
+    assert scan.sync_webull_account({"webull_account": {"enabled": True}}, NOW) is None

@@ -2457,6 +2457,10 @@ def sync_webull_account(cfg: dict, now: dt.datetime, force: bool = False, show_f
     opts = webull_account_settings(cfg)
     if not (opts["enabled"] or force):
         return None
+    if not force:
+        import webull_source
+        if not webull_source.CREDENTIALS_FILE.exists():
+            return None                        # no Webull key on this machine: nothing to sync
     state = _read_json(ACCOUNT_FILE)
     try:
         last = dt.datetime.fromisoformat(state["synced_at"])
@@ -2482,9 +2486,12 @@ def sync_webull_account(cfg: dict, now: dt.datetime, force: bool = False, show_f
         if got["account_value"] is not None:
             history = (history + [[stamp, got["account_value"]]])[-ACCOUNT_HISTORY_KEEP:]
         write_json_atomic(ACCOUNT_FILE, {"synced_at": stamp, "account_value": got["account_value"], "cash": got["cash"],
-                                         "account": f"...{got['account_id_suffix']}", "positions": len(got["positions"]),
+                                         "account": f"...{got['account_id_suffix']}", "label": got.get("account_label") or "",
+                                         "positions": len(got["positions"]),
                                          "error": None, "history": history})
     return {**summary, "account_value": got["account_value"], "cash": got["cash"],
+            "account": f"{got.get('account_label') or 'account'} ...{got['account_id_suffix']}",
+            "checked": got.get("checked") or [],
             "positions": got["positions"], "fields": got.get("fields")}
 
 
@@ -3253,6 +3260,10 @@ def main(argv=None) -> int:
             print(f"Webull account problem: {got['error']}", file=sys.stderr, flush=True)
             return 1
         val = got.get("account_value")
+        for a in got.get("checked") or []:
+            print(f"  read {a['label'] or 'account'} ...{a['suffix']}: {a['positions']} positions, value "
+                  + (f"${a['account_value']:,.2f}" if a.get("account_value") is not None else "not found"))
+        print(f"Using: {got.get('account', '')}")
         print(f"Webull account value: {'$' + format(val, ',.2f') if val else 'not found'}"
               + (f"   cash: ${got['cash']:,.2f}" if got.get("cash") is not None else ""))
         print(f"{'TICKER':<8}{'SHARES':>10}{'AVG COST':>12}{'PRICE':>12}{'P&L':>12}")
