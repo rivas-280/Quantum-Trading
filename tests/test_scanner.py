@@ -1251,7 +1251,7 @@ def test_position_alerts_fire_once_per_level(cfg, tmp_path, monkeypatch):
     assert len(pending) == 1 and pending[0]["levels"] == [10] and rows[0]["lean"] == "against"
     lines = pending[0]["message"].split("\n")
     assert lines[0] == (":warning: **SOXL position down 10.4%** · passed -10% · paid $100.93, now $90.43 · "
-                        "8 days 15 h held · about -$294")
+                        "8 days 15 h held")
     assert lines[1] == "SOXX 4h chart leans against you (upside 0/4 vs downside 2/4, RSI 61, StochRSI 88)"
     assert "Nothing is sold automatically" in lines[2]
     assert scan.deliver_position_alerts(pending, rows, "https://hooks.slack.com/x") == []
