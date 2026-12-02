@@ -345,9 +345,9 @@ positions:
 # Webull holds is replaced by Webull's. Test it first with:
 #   python scripts/scan.py --webull-positions --no-state --show-fields
 webull_account:
-  enabled: false
+  enabled: true         # read-only: positions + account value from Webull (checked 2026-12-02)
   sync_minutes: 15
-  account_id: null      # null = the first account Webull lists
+  account_id: null      # null = the account holding your stock / ETF positions (futures skipped)
 
 # ---------------------------------------------------------------- universe
 # underlying = what gets scanned.

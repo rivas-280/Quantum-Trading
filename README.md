@@ -347,7 +347,8 @@ post, so a failed post is retried on the next scan. Nothing is ever sold.
 
 ### Positions from Webull (read-only)
 
-With `webull_account.enabled: true`, every `sync_minutes` (15) the scanner reads
+With `webull_account.enabled: true` (the default; it does nothing on a machine
+without `webull_credentials.yaml`), every `sync_minutes` (15) the scanner reads
 your Webull holdings and account value with the same App Key and approved login
 as the market data. It only asks Webull for the account list, balance and
 positions; it never places, changes or cancels an order.
@@ -358,6 +359,11 @@ positions; it never places, changes or cancels an order.
   ticker Webull holds is replaced; manual entries for anything else stay.
 - The account value goes to `state/account.json` and sizes trade plans in
   dollars (`risk.account_value` in config overrides it).
+- **Which account:** an App Key often sees several (cash, margin, futures). The
+  scanner skips futures, crypto and options accounts and uses the first one
+  holding stock / ETF positions, else the one with the most value. Set
+  `webull_account.account_id` to pin one. Holdings worth under $5 (fractional
+  leftovers) are ignored.
 - If Webull can't be reached (for example, the login needs approving again), the
   last positions are kept and the error is listed with the scan's errors.
 

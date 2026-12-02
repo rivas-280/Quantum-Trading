@@ -261,7 +261,7 @@ def build_state(now: dt.datetime | None = None) -> dict:
     account = read_json(ACCOUNT_FILE)
     saved = [p for p in (read_json(POSITIONS_FILE).get("positions") or []) if isinstance(p, dict)]
     positions = position_rows(saved, d.get("positions") or [])
-    acct = {k: account.get(k) for k in ("synced_at", "account_value", "cash", "positions", "error")}
+    acct = {k: account.get(k) for k in ("synced_at", "account_value", "cash", "positions", "error", "label")}
     acct["history"] = [h for h in (account.get("history") or []) if isinstance(h, list) and len(h) == 2][-500:]
     return {
         "now": now.isoformat(timespec="seconds"),
