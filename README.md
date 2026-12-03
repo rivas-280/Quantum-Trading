@@ -78,6 +78,9 @@ these are covered in [section 4.5](#45-other-alerts-pattern-alerts-daily-method-
   `backtest_edges.json`, which the `backtest_*.py` scripts build.
 - **`daily_method.py`**, **`market_outlook.py`** and **`ma_moves.py`** handle
   the daily long method, the morning outlook and the 20 MA move tracking.
+- **`fed_liquidity.py`** tracks Fed liquidity moves (balance sheet, Treasury
+  account, reverse repo, reserves, standing repo, discount window, Fed press
+  releases and FOMC dates) from free FRED and federalreserve.gov feeds.
 - **`snapshot.py`** draws the chart images attached to Slack alerts. These need a
   Slack bot token; webhooks can't upload images.
 
@@ -270,6 +273,18 @@ ETFs, regular-hours closed candles, 2022-2026.
 - **Morning outlook** (weekdays, 08:00 ET). Pullback risk is scored from four
   warning signs: the trend, VIX stress, credit (HYG/IEF), and weekly bearish
   setups. It also says whether there's a monthly bottom setup.
+- **Fed liquidity** (day and night, every 30 min; every 5 min on FOMC decision
+  afternoons). From the weekly H.4.1 balance sheet and daily facility data on
+  FRED, plus the Fed's monetary-policy press releases and the FOMC calendar.
+  Net liquidity = balance sheet − Treasury General Account − overnight reverse
+  repo; its 4-week change sets the regime (EXPANDING / NEUTRAL / DRAINING).
+  Posts big moves (balance sheet ±$25B a week, TGA ±$75B, reverse repo ±$50B a
+  day, reserves ±$75B, standing repo use ≥ $5B, discount window +$5B), new FOMC
+  statements and liquidity-facility announcements, a regime change, and an FOMC
+  reminder the day before and on decision day. Trade alerts and the morning
+  outlook get a one-line Fed note. It only informs: nothing is held back unless
+  you turn on `fed.blackout` in config.yaml. The web dashboard has a Fed
+  liquidity card and tile. Thresholds are in the `fed:` section.
 - **20 MA moves.** After each new signal, the scanner tracks how far price gets
   back to the 20-period moving average. The dashboard's **20 MA moves** button
   shows the hit rate.
@@ -296,6 +311,7 @@ EDGE even though filtered longs tested well. The alert says so.
 | 🌱 **Daily long setup**, ✅ **Entry confirmed**, 🟡 **Consider taking profit**, 🏁 **Exit** | the daily long method |
 | ✖ **SIGNAL ended** | an alerted setup gone for 2 scans |
 | **Morning outlook** | weekdays from 08:00 ET |
+| 🏦 **Fed liquidity: …** | a big balance sheet / TGA / reverse repo / repo-facility move, a Fed statement or facility announcement, a regime change, FOMC reminders |
 | **ETF scanner alive** (in `#heartbeat`) | every 30 minutes, day and night |
 | **Now watching N of 30 ETFs** | you change the list under *ETFs to scan* |
 
@@ -473,6 +489,7 @@ python scripts/scan.py --positions
 python scripts/scan.py --test-slack             # post one test message
 python scripts/scan.py --webull-login           # renew the Webull login
 python scripts/scan.py --outlook                # print the morning outlook now
+python scripts/scan.py --fed                    # refresh and print the Fed liquidity tracker
 python scripts/scan.py --alpaca-keys           # save and test an Alpaca API key (typed, hidden)
 python scripts/scan.py --alpaca-check          # test the saved Alpaca key
 python scripts/scan.py --ma-moves               # how often signals reached the 20 MA

@@ -200,6 +200,7 @@ SETTING_DEFAULTS = {
     "slack.lost_messages": True, "daily_method.enabled": True, "daily_method.take_profit_note": True,
     "rules.rsi.require": "lead", "outlook.enabled": True, "heartbeat.enabled": True,
     "pattern_alerts.enabled": True, "pattern_alerts.no_edge": False, "pattern_alerts.no_edge_1h_at_close": True,
+    "fed.enabled": True, "fed.post_slack": True,
 }
 TIMEFRAMES = ("1h", "2h", "4h", "1d")
 RSI_RULES = ("lead", "all", "any")

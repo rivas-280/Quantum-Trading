@@ -47,6 +47,7 @@ import ma_moves  # noqa: E402  (sibling module: 20 MA move tracking)
 import market_outlook  # noqa: E402  (morning monthly + weekly outlook)
 import daily_method  # noqa: E402  (daily long setup -> 4h-confirmed entry -> exit)
 import pattern_alerts  # noqa: E402  (pattern / setup / gap alerts flagged EDGE or NO EDGE)
+import fed_liquidity  # noqa: E402  (Fed balance sheet, TGA, reverse repo, FOMC: liquidity events)
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 DEFAULT_CONFIG = SKILL_DIR / "config.yaml"
@@ -1588,15 +1589,49 @@ def build_notification(scan: dict, cfg: dict) -> dict | None:
     if not fresh and not quick and not lost and not setups:
         return None
     now = dt.datetime.fromisoformat(scan["scanned_at"]) if scan.get("scanned_at") else dt.datetime.now(tz=ET)
+    fed = fed_context(cfg, now)
+    held = []
+    if fed["blackout"] and (setups or fresh or quick):       # fed.blackout: hold trade alerts around FOMC
+        held = sorted({x["ticker"] for x in setups + fresh + quick})
+        setups, fresh, quick = [], [], []
+    trade = ([with_fed(setup_message(x, cfg), fed) for x in setups]
+             + [with_fed(alert_message(a, cfg, scan["timeframes"]), fed) for a in fresh]
+             + [with_fed(mtf_short_message(a, cfg), fed) for a in quick])
+    notes = [fed_hold_message(held, fed["blackout"])] if held else []
     return {"channel_id": slack["channel_id"], "channel_name": slack.get("channel_name"),
-            "count": len(setups) + len(fresh) + len(quick) + len(lost), "lost_count": len(lost),
-            "messages": [setup_message(x, cfg) for x in setups]
-                        + [alert_message(a, cfg, scan["timeframes"]) for a in fresh]
-                        + [mtf_short_message(a, cfg) for a in quick]
-                        + [lost_message(g, cfg, scan["timeframes"], now) for g in lost],
+            "count": len(trade) + len(notes) + len(lost), "lost_count": len(lost), "fed_held": held,
+            "messages": trade + notes + [lost_message(g, cfg, scan["timeframes"], now) for g in lost],
             "charts": [None] * len(setups)
                       + [chart_target(a, levels, [t for t in scan["timeframes"] if t in tfs]) for a in fresh]
-                      + [None] * (len(quick) + len(lost))}
+                      + [None] * (len(quick) + len(notes) + len(lost))}
+
+
+def fed_context(cfg: dict, now: dt.datetime, state: dict | None = None) -> dict:
+    """The Fed liquidity line for trade alerts and the FOMC blackout (fed_liquidity.py),
+    from the tracker's last saved state; empty if the tracker is off or hasn't run."""
+    f = fed_liquidity.settings(cfg)
+    if not f["enabled"]:
+        return {"line": None, "blackout": None}
+    state = fed_liquidity.read_state() if state is None else state
+    return {"line": fed_liquidity.context_line(state, now) if f["context_in_alerts"] else None,
+            "blackout": fed_liquidity.blackout(now, f)}
+
+
+def with_fed(message: str, fed: dict) -> str:
+    """Put the Fed line just above the closing disclaimer of a trade alert."""
+    if not fed.get("line"):
+        return message
+    lines = message.split("\n")
+    at = len(lines) - 1 if lines and lines[-1].startswith("_") and "advice" in lines[-1] else len(lines)
+    return "\n".join(lines[:at] + [fed["line"]] + lines[at:])
+
+
+def fed_hold_message(tickers: list[str], window: dict) -> str:
+    until = dt.datetime.fromisoformat(window["until"]).astimezone(ET)
+    decision = dt.datetime.fromisoformat(window["decision"]).astimezone(ET)
+    return (f":bank: **Fed liquidity: trade alerts held for the FOMC decision** ({decision:%a %b %d %H:%M} ET)\n"
+            f"New setups on {', '.join(tickers)} weren't posted. Alerts resume after {until:%a %H:%M} ET "
+            "(fed.blackout in config.yaml).")
 
 
 def chart_target(a: dict, levels: set, timeframes: list[str]) -> dict:
@@ -2190,7 +2225,7 @@ _FEED_KINDS = (                                           # (lower-case text in 
     ("**weekly channels and wedges", "Weekly"), ("ended:", "Signal ended"), ("ish signal:", "Signal"),
     ("ish watch:", "Watch"), ("daily long", "Daily method"), ("entry confirmed", "Daily method"),
     ("taking profit", "Daily method"), ("setup failed", "Daily method"), ("exit", "Daily method"),
-    ("market outlook", "Outlook"),
+    ("market outlook", "Outlook"), ("fed liquidity", "Fed"),
 )
 
 
@@ -2201,7 +2236,7 @@ def feed_entry(text: str, image: str | None = None, posted: bool = True, when: d
     kind = next((k for needle, k in _FEED_KINDS if needle in head.lower()), "Status")
     plain = re.sub(r":[a-z0-9_+-]+:", "", head).replace("**", "").strip(" _")
     m = None
-    if kind not in ("Status", "No-edge list", "Weekly", "Outlook"):
+    if kind not in ("Status", "No-edge list", "Weekly", "Outlook", "Fed"):
         m = ((re.match(r"([A-Z]{2,5})(?=[: ])", plain) if kind == "Daily method" else None)
              or re.search(r"(?:: |weekly · )([A-Z]{2,5})(?![A-Za-z])", plain))
     return {"at": (when or dt.datetime.now(tz=ET)).isoformat(timespec="seconds"), "kind": kind,
@@ -2682,6 +2717,9 @@ def run_outlook(cfg: dict, post: bool, now: dt.datetime | None = None) -> dict:
     the alert channel when `post` (with a monthly chart if a bot token is saved)."""
     now = now or dt.datetime.now(tz=ET)
     out = market_outlook.build(cfg, lambda t, interval, period: fetch_yfinance(t, interval, period, False), now)
+    fed_line = fed_context(cfg, now)["line"]
+    if fed_line:
+        out["text"] = with_fed(out["text"], {"line": fed_line})
     out["posted"] = False
     if not post:
         return out
@@ -2974,6 +3012,43 @@ def run_loop(cfg: dict, args) -> int:
         else:
             outlook_tried = time.time()
 
+    fed_state = fed_liquidity.read_state()
+
+    def fed() -> None:
+        """Refresh the Fed liquidity tracker and post its new events (fed_liquidity.py)."""
+        nonlocal fed_state
+        now = dt.datetime.now(tz=ET)
+        live_cfg = apply_settings(cfg)
+        f = fed_liquidity.settings(live_cfg)
+        if not f["enabled"] or not fed_liquidity.due(now, fed_state, f):
+            return
+        try:
+            fed_state, new = fed_liquidity.refresh(live_cfg, now, fed_state)
+        except Exception as exc:
+            fed_state = {**fed_state, "checked_at": now.isoformat(timespec="seconds")}   # retry next interval
+            print(f"{now:%Y-%m-%d %H:%M} Fed liquidity refresh failed: {type(exc).__name__}: {exc}",
+                  file=sys.stderr, flush=True)
+            return
+        for k, v in (fed_state.get("errors") or {}).items():
+            print(f"{now:%Y-%m-%d %H:%M} Fed liquidity: {k} unavailable ({v})", file=sys.stderr, flush=True)
+        texts = [fed_liquidity.event_message(e) for e in new]
+        for t in texts:
+            print(f"{now:%Y-%m-%d %H:%M} {t.splitlines()[0]}", file=sys.stderr, flush=True)
+        feed = []
+        token, channel = bot_token(), (cfg.get("slack") or {}).get("channel_id")
+        for t in texts:
+            errs = ["not posting (paused, --post-slack off or fed.post_slack false)"]
+            if args.post_slack and not paused and f["post_slack"]:
+                if url:
+                    errs = post_to_slack([t], url)
+                elif token and channel:
+                    errs = bot_post(token, channel, t)
+                else:
+                    errs = ["no webhook"]
+            feed.append(feed_entry(t, posted=not errs, when=now))
+        record_feed(feed)
+        status.save(fed={k: fed_state.get(k) for k in ("checked_at", "regime", "next_fomc", "blackout", "errors")})
+
     control = read_control()
     paused = control["paused"]
     handled = control["scan_now"]          # ignore requests made before this start
@@ -3083,6 +3158,7 @@ def run_loop(cfg: dict, args) -> int:
                 status.save(next_check=dt.datetime.fromtimestamp(next_run, tz=ET).isoformat(timespec="seconds"))
             elif time.monotonic() - status.saved >= HEARTBEAT_SECONDS:
                 status.save()
+            fed()                               # every fed.refresh_minutes, day and night
             if (args.post_slack and not paused and time.time() - outlook_tried > 900
                     and market_outlook.due(dt.datetime.now(tz=ET), outlook_state.get("last_posted"), oo["time"])):
                 outlook()                       # weekday mornings; retried every 15 min if it fails
@@ -3118,6 +3194,8 @@ def main(argv=None) -> int:
                    help="post one test message via the heartbeat webhook (#heartbeat) and exit")
     p.add_argument("--outlook", action="store_true",
                    help="print the monthly + weekly market outlook (with --post-slack: also post it) and exit")
+    p.add_argument("--fed", action="store_true",
+                   help="refresh the Fed liquidity tracker (balance sheet, TGA, reverse repo, FOMC) and print it")
     p.add_argument("--test-chart", metavar="TICKER[:TF]",
                    help="draw one chart (e.g. SPY:4h) and post it via the Slack bot token, then exit")
     p.add_argument("--alpaca-keys", action="store_true",
@@ -3185,6 +3263,14 @@ def main(argv=None) -> int:
         if args.post_slack:
             print("Posted." if out["posted"] else "Not posted (see above).", file=sys.stderr)
         return 0
+
+    if args.fed:
+        now = dt.datetime.now(tz=ET)
+        state, new = fed_liquidity.refresh(cfg, now)
+        print(fed_liquidity.summary_text(state, now), flush=True)
+        if new:
+            print("\nNew events:\n" + "\n\n".join(fed_liquidity.event_message(e) for e in new), flush=True)
+        return 1 if len(state.get("errors") or {}) == 2 else 0
 
     if args.test_chart:
         token = bot_token()

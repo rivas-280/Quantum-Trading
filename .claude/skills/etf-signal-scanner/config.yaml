@@ -276,6 +276,38 @@ outlook:
   credit: [HYG, IEF]
   chart: true                        # attach a monthly chart when risk isn't LOW (needs the bot token)
 
+# ---------------------------------------------------------------- Fed liquidity
+# When the Fed adds or drains liquidity (scripts/fed_liquidity.py), from free
+# sources with no key: the weekly H.4.1 balance sheet and daily facility data on
+# FRED (balance sheet, Treasury General Account, overnight reverse repo, bank
+# reserves, standing repo facility, discount window), the Fed's monetary-policy
+# press releases (FOMC statements, implementation notes, facility announcements,
+# unscheduled actions) and the FOMC calendar. Net liquidity = balance sheet - TGA
+# - reverse repo; its 4-week change sets the regime (EXPANDING / NEUTRAL / DRAINING).
+# The --loop scanner refreshes it day and night, posts new events to
+# slack.channel_id, shows it on the web dashboard, and adds a one-line Fed note
+# to trade alerts and the morning outlook. `scan.py --fed` prints it now.
+# Inform only (Alex, 2026-12-02): nothing is held back unless blackout.enabled.
+fed:
+  enabled: true
+  post_slack: true
+  refresh_minutes: 30
+  fomc_day_refresh_minutes: 5        # 13:55-15:30 ET on decision days, to catch the statement
+  regime_weeks: 4
+  regime_threshold_b: 75             # $B of net liquidity change over regime_weeks
+  thresholds_b:                      # post an event when a reading moves at least this much ($B)
+    balance_sheet_week: 25
+    tga_week: 75
+    rrp_day: 50
+    reserves_week: 75
+    repo_usage: 5                    # standing repo lent in a day
+    discount_window_week: 5
+  fomc_dates: null                   # null = built-in 2026-2028 decision days; or a list of YYYY-MM-DD
+  fomc_reminder_days: 1              # post a reminder the day before and on decision day
+  context_in_alerts: true
+  # Hold trade alerts (long, short, 4h setups) around FOMC decisions. Off: inform only.
+  blackout: {enabled: false, before_hours: 24, after_hours: 18}
+
 # ---------------------------------------------------------------- pattern alerts
 # Every chart pattern, setup and gap the pattern work built, posted when a
 # regular-hours candle closes (scripts/pattern_alerts.py), each flagged by the
