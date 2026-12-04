@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """ETF Signal Scanner web dashboard: the scanner's status, last scan, 4h bearish
-setups with their trade plans, your positions and account value, in a browser.
+setups with their trade plans, your positions and account value, and your
+position history with P&L per fund (state/trade_journal.json), in a browser.
 
     pythonw web_dashboard.py            (the installer adds an "ETF Scanner (web)" shortcut)
     python web_dashboard.py --port 8765 --no-browser
@@ -34,6 +35,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import dashboard_core as core
+import trade_journal
 
 SKILL_DIR = Path(__file__).resolve().parent.parent
 STATE = SKILL_DIR / "state"
@@ -200,25 +202,51 @@ def moves(limit: int = 150) -> dict:
     return {"summary": a, "open": len(store["open"]), "rows": [{k: m.get(k) for k in keys} for m in rows]}
 
 
+def _price_paid(text) -> float | None:
+    s = str(text if text is not None else "").strip().lstrip("$").replace(",", "")
+    if not s:
+        return None
+    try:
+        v = float(s)
+    except ValueError:
+        v = 0.0
+    if not (v > 0 and v < 1e7):
+        raise ValueError("Enter the price you sold at, e.g. 47.10 (or leave it empty for the latest price).")
+    return v
+
+
 def change_positions(body: dict, now: dt.datetime) -> dict:
-    """Add or remove a manual position. Webull ones come back at the next sync, so they can't be removed here."""
+    """Add, close (sold: recorded in the trade journal) or remove (a mistake: not recorded) a manual
+    position. Webull ones come back at the next sync, so they can't be closed or removed here."""
     saved = [p for p in (read_json(POSITIONS_FILE).get("positions") or []) if isinstance(p, dict)]
+    priced = {r.get("id"): r for r in (read_json(DASHBOARD_FILE).get("positions") or []) if isinstance(r, dict)}
+    prices = {r.get("ticker"): r.get("price") for r in priced.values() if r.get("ticker")}
     if body.get("add"):
         a = body["add"]
         pos, err = core.parse_position(a.get("ticker", ""), a.get("price", ""), a.get("shares", ""), now)
         if err:
             raise ValueError(err)
         saved.append(pos)
-    elif body.get("remove"):
-        target = next((p for p in saved if p.get("id") == body["remove"]), None)
-        if target is None:
-            raise ValueError("That position is no longer in the list.")
-        if target.get("source") == "webull":
-            raise ValueError("This one comes from your Webull account; sell or close it there.")
-        saved = [p for p in saved if p is not target]
-    else:
+        write_atomic(POSITIONS_FILE, {"positions": saved})
+        trade_journal.record(saved, prices, now)
+        return {"ok": True}
+    target_id = body.get("close") or body.get("remove")
+    if not target_id:
         raise ValueError("nothing to change")
+    target = next((p for p in saved if p.get("id") == target_id), None)
+    if target is None:
+        raise ValueError("That position is no longer in the list.")
+    if target.get("source") == "webull":
+        raise ValueError("This one comes from your Webull account; sell or close it there.")
+    saved = [p for p in saved if p is not target]
+    if body.get("close"):
+        exit_px = _price_paid(body.get("price"))
+        write_atomic(POSITIONS_FILE, {"positions": saved})
+        ticker = str(target.get("ticker") or "").upper()
+        trade_journal.record(saved, prices, now, exit_prices={ticker: exit_px} if exit_px else None)
+        return {"ok": True, "estimated": exit_px is None}
     write_atomic(POSITIONS_FILE, {"positions": saved})
+    trade_journal.forget(str(target_id), saved)
     return {"ok": True}
 
 
@@ -286,6 +314,7 @@ def build_state(now: dt.datetime | None = None) -> dict:
         "lost": d.get("recent_lost") or [],
         "positions": positions,
         "positions_checked": d.get("positions_checked"),
+        "pnl": trade_journal.summarize(trade_journal.load()["fills"], positions, now),
         "account": acct,
         "outlook": d.get("outlook"),
         "fed": fed_summary(read_json(FED_FILE)),

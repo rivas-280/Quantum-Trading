@@ -156,6 +156,14 @@
   .picks { display: grid; grid-template-columns: repeat(3, 1fr); gap: 2px 12px; max-height: 50vh; overflow: auto; margin-top: 10px; }
   input[type=checkbox], input[type=radio] { accent-color: var(--accent); margin-top: 3px; }
   .ended { opacity: .75; }
+  .pnl-tot { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .pnl-tot div { background: var(--panel2); border: 1px solid var(--line); border-radius: 12px; padding: 9px 12px; font-size: 12px; color: var(--muted); }
+  .pnl-tot b { display: block; font-size: 17px; color: var(--text); font-weight: 650; font-variant-numeric: tabular-nums; }
+  table.t td.n, table.t th.n { text-align: right; font-variant-numeric: tabular-nums; }
+  table.t tr.pick { cursor: pointer; } table.t tr.pick.sel td { background: var(--accent-soft); }
+  .est { color: var(--faint); cursor: help; }
+  .closeform { display: grid; grid-template-columns: 1fr auto auto auto; gap: 6px; margin-top: 6px; grid-column: 1 / -1; }
+  @media (max-width: 1150px) { .pnl-tot { grid-template-columns: repeat(2, 1fr); } }
   @media (max-width: 1150px) { .layout { grid-template-columns: 1fr; } .kpis { grid-template-columns: repeat(2, 1fr); } }
 </style>
 </head>
@@ -204,11 +212,20 @@
           <button class="chip on" id="tBB" title="Bollinger Bands (20, 2)">Bollinger</button>
           <button class="chip on" id="tInd" title="RSI, StochRSI and MACD panels">Indicators</button>
           <button class="chip on" id="tDraw" title="Pattern lines and targets, channels and wedges, setups, open gaps">Drawings</button>
+          <button class="chip on" id="tPos" title="Your buys (B) and sells (S), the spans you held the fund, and your average cost">My trades</button>
           <span class="cnote" id="cnote"></span>
         </div>
         <div class="legend" id="clegend"></div>
         <div id="chart"><div class="tip" id="tip"></div></div>
         <div id="candles"><canvas id="cv"></canvas></div>
+      </div>
+
+      <div class="card" id="pnlCard" style="margin-top:16px">
+        <div class="head"><h2>Position history &amp; P&amp;L</h2><span class="muted small" id="pnlNote"></span><span class="spacer"></span>
+          <button class="chip" id="pnlTrades">Trade history</button></div>
+        <div class="pnl-tot" id="pnlTot"></div>
+        <div style="overflow:auto"><table class="t" id="pnlAssets"></table></div>
+        <div id="pnlTradesWrap" style="display:none;margin-top:14px;max-height:420px;overflow:auto"><table class="t" id="pnlTradeRows"></table></div>
       </div>
 
       <div class="section-title"><h2>Bearish 4h setups</h2><span class="muted small">backtested: about 62% of these fell over 2 days vs 51% at random</span></div>
@@ -414,7 +431,8 @@ function chartOptions() {
   const opts = [];
   if ((S.account.history || []).length >= 2) opts.push("ACCOUNT");
   for (const s of S.setups || []) if (!opts.includes(s.ticker)) opts.push(s.ticker);
-  for (const p of S.positions || []) { const r = rowFor(p.ticker); if (r && r.spark && !opts.includes(p.ticker)) opts.push(p.ticker); }
+  for (const p of S.positions || []) if (!opts.includes(p.ticker)) opts.push(p.ticker);        // candles load for any fund
+  for (const a of pnlAssets()) if ((a.open || a.trades) && !opts.includes(a.ticker)) opts.push(a.ticker);
   for (const r of interesting()) if (opts.length < 8 && r.spark && !opts.includes(r.ticker)) opts.push(r.ticker);
   return opts;
 }
@@ -436,16 +454,84 @@ function renderChart() {
   }
   const r = rowFor(chartKey);
   $("chartCap").textContent = `${chartKey}${r ? " · " + r.name : ""}`;
-  $("chartVal").textContent = money(r ? r.price : null);
+  const pa = assetFor(chartKey);
+  $("chartVal").textContent = money(r ? r.price : pa ? pa.price : null);
   showCandles(chartKey);
 }
 
 // ---------------------------------------------------------------- candle chart (indicators + drawings)
 const CTFS = [["15m", "15m"], ["1h", "1h"], ["2h", "2h"], ["4h", "4h"], ["1d", "1D"]];
-const C = {tf: "1h", data: {}, loading: {}, key: null, count: 120, offset: 0, hover: null, bb: true, ind: true, draw: true, drag: null};
+const C = {tf: "1h", data: {}, loading: {}, key: null, count: 120, offset: 0, hover: null, bb: true, ind: true, draw: true, pos: true, drag: null};
 const COL = {up: "#3fb97a", down: "#f2555a", bb: "#6c8cff", mid: "#e3b341", grid: "#221f2e", text: "#918ca6", cross: "#5f5a73",
              r1: "#e3b341", r2: "#b48cff", k: "#6c8cff", d: "#ff8a3d", macd: "#6c8cff", sig: "#ff8a3d",
-             pattern: "#ff8a3d", trend: "#b48cff", setup: "#e3b341", target: "#3fb97a", stop: "#f2555a", zone: "rgba(108,140,255,.12)"};
+             pattern: "#ff8a3d", trend: "#b48cff", setup: "#e3b341", target: "#3fb97a", stop: "#f2555a", zone: "rgba(108,140,255,.12)",
+             buy: "#4cc3ff", sell: "#ff6fd8", cost: "#4cc3ff"};
+
+// ---------------------------------------------------------------- your trades on the chart
+function pnlAssets() { return (S && S.pnl && S.pnl.assets) || []; }
+function assetFor(t) { return pnlAssets().find(a => a.ticker === t); }
+function fillsFor(t) { return ((S && S.pnl && S.pnl.fills) || []).filter(f => f.ticker === t); }
+function tripsFor(t) {
+  const p = (S && S.pnl) || {};
+  return [...(p.trades || []).filter(x => x.ticker === t), ...(p.open || []).filter(x => x.ticker === t).map(x => ({...x, open: true}))];
+}
+function barAt(d, iso) {          // the candle holding that time: -1 before the first one shown
+  const ts = new Date(iso).getTime() / 1000; if (!isFinite(ts) || ts < d.t[0]) return -1;
+  let lo = 0, hi = d.t.length - 1;
+  while (lo < hi) { const mid = (lo + hi + 1) >> 1; if (d.t[mid] <= ts) lo = mid; else hi = mid - 1; }
+  return lo;
+}
+function tradeSpans(x, d, g) {    // shaded spans you held the fund (green won / red lost), under the candles
+  for (const tr of tripsFor(d.ticker)) {
+    const i0 = barAt(d, tr.opened), i1 = tr.open ? d.c.length - 1 : barAt(d, tr.closed);
+    if (i1 < g.start || (i0 >= g.end) || (i1 < 0)) continue;
+    const a = i0 < g.start ? g.L : g.X(i0) - g.cw / 2, b = Math.min(g.X(Math.min(i1, g.end - 1)) + g.cw / 2, g.W - g.R);
+    const won = tr.open ? d.c[d.c.length - 1] >= tr.entry : (tr.pct || 0) > 0;
+    x.fillStyle = won ? "rgba(63,185,122,.07)" : "rgba(242,85,90,.07)";
+    x.fillRect(a, g.P.t, Math.max(2, b - a), g.P.b - g.P.t);
+    if (!tr.open && tr.entry && tr.exit && i0 >= g.start) {             // entry -> exit line
+      x.strokeStyle = won ? COL.up : COL.down; x.lineWidth = 1.2; x.setLineDash([2, 3]);
+      x.beginPath(); x.moveTo(g.X(i0), g.Y(tr.entry)); x.lineTo(g.X(Math.min(i1, g.end - 1)), g.Y(tr.exit)); x.stroke(); x.setLineDash([]);
+    }
+  }
+}
+function tradeMarks(x, d, g) {    // B / S markers at your fill prices, and the open position's average cost
+  const a = assetFor(d.ticker);
+  if (a && a.open && a.avg_cost) {
+    const tr = tripsFor(d.ticker).find(t => t.open), i0 = tr ? barAt(d, tr.opened) : -1;
+    const x0 = i0 < g.start ? g.L : g.X(i0), y = g.Y(a.avg_cost);
+    if (i0 < g.end && y > g.P.t && y < g.P.b) {
+      x.strokeStyle = COL.cost; x.lineWidth = 1.3; x.setLineDash([6, 4]); x.beginPath(); x.moveTo(x0, y); x.lineTo(g.W - g.R, y); x.stroke(); x.setLineDash([]);
+      const txt = `Your avg cost ${fmtP(a.avg_cost)}${a.unrealized_pct != null ? " · " + pct(a.unrealized_pct) : ""}${a.unrealized != null ? " · " + signed(a.unrealized) : ""}`;
+      const w = x.measureText(txt).width, lx = Math.max(g.L + 2, Math.min(x0 + 4, g.W - g.R - w - 10));
+      x.fillStyle = "rgba(21,19,29,.9)"; x.fillRect(lx - 3, y + 4, w + 6, 15); x.fillStyle = COL.cost; x.fillText(txt, lx, y + 11.5);
+    }
+  }
+  const fills = fillsFor(d.ticker), last = fills[fills.length - 1];
+  for (const f of fills) {
+    const i = barAt(d, f.at); if (i < g.start || i >= g.end) continue;
+    const buy = f.side === "buy", c = buy ? COL.buy : COL.sell, px = g.X(i);
+    x.fillStyle = c; x.strokeStyle = "#0b0a10"; x.lineWidth = 1.5;
+    x.beginPath(); x.arc(px, g.Y(f.price), 3.5, 0, Math.PI * 2); x.fill(); x.stroke();          // the fill price
+    const y = buy ? g.Y(d.l[i]) + 24 : g.Y(d.h[i]) - 24;
+    x.beginPath(); x.moveTo(px, y + (buy ? -8 : 8)); x.lineTo(px - 7, y + (buy ? 4 : -4)); x.lineTo(px + 7, y + (buy ? 4 : -4)); x.closePath(); x.fill();
+    x.fillStyle = "#0b0a10"; x.font = "bold 9px Segoe UI, system-ui, sans-serif"; x.textAlign = "center"; x.fillText(buy ? "B" : "S", px, y + (buy ? 0 : 0)); x.textAlign = "left";
+    x.font = "11px Segoe UI, system-ui, sans-serif";
+    if (f === last || i === C.hover) {
+      const txt = `${buy ? "Bought" : "Sold"}${f.shares ? " " + (+f.shares).toLocaleString() : ""} @ ${fmtP(f.price)}${f.estimated ? " ≈" : ""}`;
+      const w = x.measureText(txt).width, lx = Math.max(g.L + w / 2 + 2, Math.min(g.W - g.R - w / 2 - 4, px)), ly = y + (buy ? 17 : -17);
+      x.fillStyle = "rgba(21,19,29,.9)"; x.fillRect(lx - w / 2 - 3, ly - 7, w + 6, 14);
+      x.fillStyle = c; x.textAlign = "center"; x.fillText(txt, lx, ly); x.textAlign = "left";
+    }
+  }
+}
+function positionLine(t) {
+  const a = assetFor(t); if (!a) return "";
+  let s = "";
+  if (a.open) s += ` · you hold ${a.shares ? (+a.shares).toLocaleString() + " sh " : ""}@ ${money(a.avg_cost)}${a.unrealized_pct != null ? `, <span class="${cls(a.unrealized_pct)}">${pct(a.unrealized_pct)}${a.unrealized != null ? " " + signed(a.unrealized) : ""}</span>` : ""}`;
+  if (a.trades) s += ` · realized <span class="${cls(a.realized)}">${signed(a.realized)}</span> over ${a.trades} trade${a.trades === 1 ? "" : "s"}${a.win_rate != null ? ` (${Math.round(a.win_rate)}% won)` : ""}`;
+  return s ? `<span class="muted">${s}</span>` : "";
+}
 
 function showModeLine(on) {
   $("chart").style.display = on ? "" : "none";
@@ -548,6 +634,8 @@ function drawCandles(d) {
       x.fillStyle = t.color; x.fillText(t.text, W - R - 5, t.y); }
     x.textAlign = "left";
   }
+  const g = {start, end, X, Y, L, R, W, cw, P: P.price};
+  if (C.pos) tradeSpans(x, d, g);
   // candles
   for (let i = start; i < end; i++) { if (d.c[i] == null) continue; const up = d.c[i] >= d.o[i], c = up ? COL.up : COL.down, px = X(i);
     x.strokeStyle = c; x.lineWidth = 1; x.beginPath(); x.moveTo(px, Y(d.h[i])); x.lineTo(px, Y(d.l[i])); x.stroke();
@@ -559,6 +647,7 @@ function drawCandles(d) {
       const w = x.measureText(m.label).width, lx = Math.max(L + w / 2, Math.min(W - R - w / 2 - 2, X(i)));
       x.fillStyle = "rgba(21,19,29,.85)"; x.fillRect(lx - w / 2 - 3, y + (bull ? 14 : -14) - 7, w + 6, 14);
       x.fillStyle = "#eeebf7"; x.textAlign = "center"; x.fillText(m.label, lx, y + (bull ? 14 : -14)); x.textAlign = "left"; } }
+  if (C.pos) tradeMarks(x, d, g);
   x.restore();
   // last price tag
   const lc = d.c[end - 1]; if (lc != null) { const y = Y(lc); x.fillStyle = d.c[end - 1] >= d.o[end - 1] ? COL.up : COL.down; x.fillRect(W - R + 2, y - 9, R - 4, 18); x.fillStyle = "#0b0a10"; x.fillText(fmtP(lc), W - R + 6, y); }
@@ -596,6 +685,7 @@ function drawCandles(d) {
   $("chartSub").innerHTML = first ? `<span class="${cls(last - first)}">${pct((last / first - 1) * 100)}</span> <span class="muted">over the ${vis} ${esc(d.tf)} candles shown</span>` : "";
   if (d.verdict) { const v = d.verdict, n = v.enabled || 4;
     $("chartSub").innerHTML += ` <span class="muted">· now: bullish ${v.bull_met}/${n}${v.bull_level ? " " + esc(v.bull_level) : ""}, bearish ${v.bear_met}/${n}${v.bear_level ? " " + esc(v.bear_level) : ""}</span>`; }
+  $("chartSub").innerHTML += positionLine(d.ticker);
 }
 
 function legend(d, i) {
@@ -605,6 +695,8 @@ function legend(d, i) {
   if (C.bb) s += ` &nbsp; BB <b>${fmtP(d.bb.l[i])}–${fmtP(d.bb.u[i])}</b>`;
   if (C.ind) { s += " &nbsp; " + Object.keys(d.rsi).map(k => `RSI${k} <b>${f(d.rsi[k][i])}</b>`).join(" ");
     s += ` &nbsp; K/D <b>${f(d.stoch.k[i])}/${f(d.stoch.d[i])}</b> &nbsp; MACD hist <b>${d.macd.h[i] == null ? "—" : d.macd.h[i].toFixed(3)}</b>`; }
+  if (C.pos) for (const fl of fillsFor(d.ticker)) if (barAt(d, fl.at) === i)
+    s += ` &nbsp; <b style="color:${fl.side === "buy" ? COL.buy : COL.sell}">${fl.side === "buy" ? "Bought" : "Sold"}${fl.shares ? " " + (+fl.shares).toLocaleString() : ""} @ ${fmtP(fl.price)}${fl.estimated ? " (estimated)" : ""}</b>`;
   $("clegend").innerHTML = s;
 }
 
@@ -625,7 +717,7 @@ $("cv").addEventListener("dblclick", () => { const d = currentCandles(); if (!d)
 $("ctools").addEventListener("click", ev => {
   const b = ev.target.closest("[data-ctf]");
   if (b) { C.tf = b.dataset.ctf; C.key = null; renderChart(); return; }
-  const id = ev.target.id, map = {tBB: "bb", tInd: "ind", tDraw: "draw"};
+  const id = ev.target.id, map = {tBB: "bb", tInd: "ind", tDraw: "draw", tPos: "pos"};
   if (map[id]) { C[map[id]] = !C[map[id]]; ev.target.classList.toggle("on", C[map[id]]); const d = currentCandles(); if (d) drawCandles(d); }
 });
 
@@ -692,7 +784,8 @@ function renderKpis() {
     ["Account value", k.account_value == null ? "—" : money(k.account_value, 0),
       k.account_value == null ? (a.error ? `<span class="err">Webull: ${esc(a.error.slice(0, 60))}</span>` : "Webull sync is off") :
       (k.day_change_pct != null ? `<span class="${cls(k.day_change_pct)}">${pct(k.day_change_pct, 2)}</span> today` : `synced ${esc(ago(a.synced_at))}`)],
-    ["Open P&L", `<span class="${cls(k.open_pnl)}">${signed(k.open_pnl)}</span>`, `${k.positions} position${k.positions === 1 ? "" : "s"} · ${money(k.invested, 0)} invested`],
+    ["Open P&L", `<span class="${cls(k.open_pnl)}">${signed(k.open_pnl)}</span>`, `${k.positions} position${k.positions === 1 ? "" : "s"} · ${money(k.invested, 0)} invested`
+      + (S.pnl && S.pnl.total.trades ? ` · realized <span class="${cls(S.pnl.total.realized)}">${signed(S.pnl.total.realized)}</span>` : "")],
     ["Cash", money(k.cash, 0), k.cash != null && k.account_value ? `${(k.cash / k.account_value * 100).toFixed(0)}% of the account` : "from Webull"],
     ["Bearish 4h setups", String(k.setups), k.setups ? "trade plans below" : "none on the last 4h candle"],
     fedTile(),
@@ -738,6 +831,7 @@ function renderFed() {
     <div style="margin-top:8px">${ev || '<div class="empty">No liquidity events yet.</div>'}</div>`;
 }
 
+let closing = {id: null, price: ""};
 function renderPositions() {
   const a = S.account, k = S.kpis;
   $("acct").innerHTML = `<div class="muted small">Account value</div><div class="bigval">${money(k.account_value, 0)}</div>
@@ -751,9 +845,43 @@ function renderPositions() {
     return `<div class="pos"><span class="avatar">${esc(p.ticker.slice(0, 4))}</span>
       <div><b>${esc(p.ticker)}</b> <span class="muted small">${p.shares ? esc(p.shares) + " sh @ " : "@ "}$${Number(p.entry).toFixed(2)}${p.source === "webull" ? " · Webull" : ""}</span>
         <div class="small ${p.lean === "against" ? "down" : "muted"}">${esc(lean)}${p.alerted ? " · alerted at −" + esc(p.alerted) + "%" : ""}${p.error ? '<span class="err">price unavailable</span>' : ""}</div></div>
-      <div class="r"><b>${p.price == null && !p.error ? '<span class="muted small">next scan…</span>' : money(p.price)}${p.source === "webull" ? "" : ` <button class="x" data-rm="${esc(p.id)}" title="Remove from the list">×</button>`}</b><span class="small ${cls(p.change_pct)}">${p.price == null ? "" : pct(p.change_pct)}${p.pnl != null ? " · " + signed(p.pnl) : ""}</span></div></div>`;
+      <div class="r"><b>${p.price == null && !p.error ? '<span class="muted small">next scan…</span>' : money(p.price)}${p.source === "webull" ? "" : ` <button class="x" data-closepos="${esc(p.id)}" title="Sold it, or remove it from the list">×</button>`}</b><span class="small ${cls(p.change_pct)}">${p.price == null ? "" : pct(p.change_pct)}${p.pnl != null ? " · " + signed(p.pnl) : ""}</span></div>
+      ${closing.id === p.id ? `<div class="closeform"><input type="text" id="closePx" placeholder="Sold at (empty = ${p.price == null ? "latest price" : "$" + Number(p.price).toFixed(2)})" value="${esc(closing.price)}">
+        <button class="primary" data-sold="${esc(p.id)}" title="Record the sale in your trade history (P&L)">Sold</button><button data-rm="${esc(p.id)}" title="Entered by mistake: remove it without recording a trade">Delete</button><button data-cancelclose="1">Cancel</button></div>` : ""}</div>`;
   }).join("");
 }
+
+let showTrades = false;
+function renderPnl() {
+  const p = S.pnl || {assets: [], total: {}, trades: []}, t = p.total || {};
+  const est = '<span class="est" title="Estimated: the sale price is the latest price the scanner or Webull had when the position disappeared">≈</span>';
+  $("pnlNote").textContent = p.started ? "recorded since " + when(p.started, true) : "fills in as your positions change";
+  $("pnlTot").innerHTML = [
+    ["Realized P&L", `<span class="${cls(t.realized)}">${signed(t.realized, 2)}</span>${t.estimated ? " " + est : ""}`, t.realized_today ? `${signed(t.realized_today, 2)} today` : "closed trades"],
+    ["Unrealized P&L", `<span class="${cls(t.unrealized)}">${signed(t.unrealized, 2)}</span>`, "open positions"],
+    ["Total", `<span class="${cls(t.total)}">${signed(t.total, 2)}</span>`, "realized + unrealized"],
+    ["Closed trades", String(t.trades || 0), t.win_rate != null ? `${Math.round(t.win_rate)}% won (${t.wins} of ${t.trades})` : "none yet"],
+    ["Funds", String(p.assets.length), `${p.assets.filter(a => a.open).length} open now`],
+  ].map(([c, v, s]) => `<div>${c}<b>${v}</b>${esc(s)}</div>`).join("");
+  if (!p.assets.length) { $("pnlAssets").innerHTML = `<tr><td class="empty">No positions or trades yet. Buys and sells are recorded as your Webull holdings or the positions you add change.</td></tr>`; }
+  else $("pnlAssets").innerHTML = `<tr><th>Fund</th><th class="n">Holding</th><th class="n">Avg cost</th><th class="n">Price</th><th class="n">Unrealized</th><th class="n">Realized</th><th class="n">Total</th><th class="n">Trades</th><th class="n">Won</th><th class="n">Best / worst</th></tr>` +
+    p.assets.map(a => `<tr class="pick ${chartKey === a.ticker ? "sel" : ""}" data-k="${esc(a.ticker)}" title="Show ${esc(a.ticker)} on the chart">
+      <td><b>${esc(a.ticker)}</b>${a.open ? "" : ' <span class="muted small">closed</span>'}</td>
+      <td class="n">${a.open ? (a.shares ? (+a.shares).toLocaleString() + " sh" : "open") : "—"}</td><td class="n">${a.open ? money(a.avg_cost) : "—"}</td><td class="n">${a.open ? money(a.price) : "—"}</td>
+      <td class="n ${cls(a.unrealized)}">${a.open ? signed(a.unrealized, 2) + (a.unrealized_pct != null ? `<div class="small">${pct(a.unrealized_pct)}</div>` : "") : "—"}</td>
+      <td class="n ${a.trades ? cls(a.realized) : ""}">${a.trades ? signed(a.realized, 2) + (a.estimated ? " " + est : "") : "—"}</td>
+      <td class="n ${cls(a.total)}"><b>${signed(a.total, 2)}</b></td><td class="n">${a.trades || "—"}</td>
+      <td class="n">${a.win_rate != null ? Math.round(a.win_rate) + "%" : "—"}</td><td class="n">${a.best_pct != null ? `<span class="up">${pct(a.best_pct)}</span> / <span class="${cls(a.worst_pct)}">${pct(a.worst_pct)}</span>` : "—"}</td></tr>`).join("");
+  $("pnlTrades").classList.toggle("on", showTrades);
+  $("pnlTradesWrap").style.display = showTrades ? "" : "none";
+  const held = h => h == null ? "—" : h < 24 ? Math.max(1, Math.round(h)) + " h" : (h / 24).toFixed(1) + " d";
+  $("pnlTradeRows").innerHTML = (p.trades || []).length ? `<tr><th>Fund</th><th>Bought</th><th>Sold</th><th class="n">Held</th><th class="n">Shares</th><th class="n">Entry</th><th class="n">Exit</th><th class="n">P&L</th><th class="n">%</th></tr>` +
+    p.trades.map(tr => `<tr class="pick" data-k="${esc(tr.ticker)}"><td><b>${esc(tr.ticker)}</b></td><td>${esc(when(tr.opened, true))}</td><td>${esc(when(tr.closed, true))}</td><td class="n">${held(tr.hours)}</td>
+      <td class="n">${tr.shares ? (+tr.shares).toLocaleString() : "—"}</td><td class="n">${money(tr.entry)}</td><td class="n">${money(tr.exit)}${tr.estimated ? " " + est : ""}</td>
+      <td class="n ${cls(tr.pnl)}">${signed(tr.pnl, 2)}</td><td class="n ${cls(tr.pct)}">${pct(tr.pct, 2)}</td></tr>`).join("")
+    : `<tr><td class="empty">No closed trades yet.</td></tr>`;
+}
+$("pnlTrades").onclick = () => { showTrades = !showTrades; renderPnl(); };
 
 function renderFeed() {
   const f = S.feed || [];
@@ -797,7 +925,8 @@ function render() {
   const rows = interesting();
   $("watch").innerHTML = rows.length ? rows.map(watchCard).join("") : `<div class="card empty">No scan results yet.</div>`;
   $("watchNote").textContent = rows.length ? "most active first · ▲▼ = which way each timeframe leans" : "";
-  renderPositions(); renderFed(); renderFeed(); renderEnded();
+  if (!(document.activeElement && document.activeElement.id === "closePx")) renderPositions();      // don't wipe what you're typing
+  renderPnl(); renderFed(); renderFeed(); renderEnded();
   if (tab === "health") renderHealth();
 }
 
@@ -900,11 +1029,22 @@ $("posForm").onsubmit = async ev => {
   } catch (e) { say("posMsg", e.message, "bad"); }
 };
 document.addEventListener("click", async ev => {
+  const op = ev.target.closest("[data-closepos]"), cancel = ev.target.closest("[data-cancelclose]");
+  if (op || cancel) { ev.stopPropagation(); closing = {id: op && closing.id !== op.dataset.closepos ? op.dataset.closepos : null, price: ""}; renderPositions(); if (closing.id) $("closePx").focus(); return; }
+  const sold = ev.target.closest("[data-sold]");
+  if (sold) {
+    ev.stopPropagation();
+    try { const d = await post("/api/positions", {close: sold.dataset.sold, price: ($("closePx") || {}).value || ""});
+      closing = {id: null, price: ""}; say("posMsg", "Sale recorded in your trade history" + (d.estimated ? " at the latest price." : "."), "ok"); load(); }
+    catch (e) { say("posMsg", e.message, "bad"); }
+    return;
+  }
   const rm = ev.target.closest("[data-rm]"); if (!rm) return;
   ev.stopPropagation();
-  try { await post("/api/positions", {remove: rm.dataset.rm}); say("posMsg", "Removed.", "ok"); load(); }
+  try { await post("/api/positions", {remove: rm.dataset.rm}); closing = {id: null, price: ""}; say("posMsg", "Removed, no trade recorded.", "ok"); load(); }
   catch (e) { say("posMsg", e.message, "bad"); }
 }, true);
+document.addEventListener("input", ev => { if (ev.target.id === "closePx") closing.price = ev.target.value; });
 
 $("checkForm").onsubmit = async ev => {
   ev.preventDefault();
