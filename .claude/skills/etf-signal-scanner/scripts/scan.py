@@ -2517,6 +2517,7 @@ def sync_webull_account(cfg: dict, now: dt.datetime, force: bool = False, show_f
     merged, summary = wa.merge_positions(existing, got["positions"], now)
     if write:
         write_json_atomic(POSITIONS_FILE, {"positions": merged})
+        journal_positions(merged, {h["ticker"]: h.get("price") for h in got["positions"]}, now)
         history = [h for h in (state.get("history") or []) if isinstance(h, list) and len(h) == 2]
         if got["account_value"] is not None:
             history = (history + [[stamp, got["account_value"]]])[-ACCOUNT_HISTORY_KEEP:]
@@ -2528,6 +2529,21 @@ def sync_webull_account(cfg: dict, now: dt.datetime, force: bool = False, show_f
             "account": f"{got.get('account_label') or 'account'} ...{got['account_id_suffix']}",
             "checked": got.get("checked") or [],
             "positions": got["positions"], "fields": got.get("fields")}
+
+
+def journal_positions(positions: list[dict], prices: dict, now: dt.datetime | None = None) -> None:
+    """Record buys / sells since the last look in state/trade_journal.json (the chart's position
+    history and P&L per fund). Never raises: the journal must not stop a scan."""
+    try:
+        import trade_journal
+        fills = trade_journal.record(positions, prices, _as_et(now))
+    except Exception as exc:
+        print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} trade journal not updated: {exc}", file=sys.stderr, flush=True)
+        return
+    for f in fills:
+        print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} Trade journal: {f['side']} {f['ticker']} "
+              f"{f['shares'] if f['shares'] else ''} @ {f['price']}{' (estimated)' if f['estimated'] else ''}",
+              file=sys.stderr, flush=True)
 
 
 def account_value(cfg: dict) -> float | None:
@@ -3067,7 +3083,10 @@ def run_loop(cfg: dict, args) -> int:
 
     def positions(reason: str) -> None:
         """Price your positions, post newly crossed loss alerts, show them on the dashboard."""
+        saved = _read_json(POSITIONS_FILE)
         if not read_positions():
+            if isinstance(saved.get("positions"), list):          # an empty list, not an unreadable file
+                journal_positions(saved["positions"], {})
             status.save(positions=[], positions_checked=stamp())
             return
         try:
@@ -3075,6 +3094,8 @@ def run_loop(cfg: dict, args) -> int:
         except Exception as exc:
             print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} position check failed: {exc}", file=sys.stderr, flush=True)
             return
+        if isinstance(saved.get("positions"), list):   # catches edits from the desktop window too
+            journal_positions(saved["positions"], {r["ticker"]: r.get("price") for r in rows})
         for a in pending:
             print(f"{dt.datetime.now(tz=ET):%Y-%m-%d %H:%M} Position alert: {a['message'].splitlines()[0]}",
                   file=sys.stderr, flush=True)
